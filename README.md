@@ -36,10 +36,14 @@ install `usb-device-cdc` explicitly first:
 
 ```bash
 mpremote mip install usb-device-cdc
-mpremote cp -r microharp/ :
+mpremote cp -r src :microharp
 mpremote cp example/example_secondary_cdc.py :main.py
 mpremote reset
 ```
+
+If the board already has a `microharp` folder, delete it first
+(`mpremote rm -r :microharp`). Otherwise `cp -r` copies into it and the
+files end up in `microharp/src/`.
 
 For a fully offline install, vendor the dependency on-device first, then
 use the copy commands above.
@@ -93,7 +97,7 @@ accessible on `/dev/ttyACM0`. Requires MicroPython ≥ 1.23 with the
 ## Layout
 
 ```text
-microharp/
+src/              the package (installed on the board as microharp/)
   __init__.py     public API
   framing.py      encode/decode + viper checksum
   clock.py        Clock + sync_task (UART RX of sync packets)
@@ -106,7 +110,7 @@ microharp/
   heartbeat.py    1 Hz heartbeat EVENT when enabled
   device.py       HarpDevice — top-level orchestrator + HOFs
   queue.py        small asyncio queue
-example/          eight runnable examples (see below)
+example/          nine runnable examples (see below)
 test/             CPython unit tests + host-side benchmark (benchmark.py)
 doc/              documentation (TRANSPORTS, TASKS, API, ARCHITECTURE, TESTING)
 package.json      mip metadata + dependency declaration

@@ -73,6 +73,10 @@ It makes edges on `TEST_PIN` (GP14) by switching only the internal pulls;
 change it if your board uses that GPIO.
 
 ```bash
-mpremote cp -r src/ :lib/microharp
+mpremote cp -r src :lib/microharp
 mpremote run test/hw_dual_core.py
 ```
+
+If `/lib/microharp` already exists on the board, delete it first
+(`mpremote rm -r :lib/microharp`), or the files are copied into
+`/lib/microharp/src/`.

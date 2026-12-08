@@ -4,7 +4,7 @@
 
 Install the package, then run this file from the host:
 
-    mpremote cp -r src/ :lib/microharp
+    mpremote cp -r src :lib/microharp
     mpremote run test/hw_dual_core.py
 
 No Harp host is needed: core 1 runs a real HarpDevice over an in-memory

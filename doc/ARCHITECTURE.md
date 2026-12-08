@@ -3,7 +3,7 @@
 ## Module layout
 
 ```text
-microharp/
+src/              installed on the board as microharp/
   __init__.py     public API
   framing.py      encode/decode + viper checksum
   clock.py        Clock + sync_task (UART RX of sync packets)

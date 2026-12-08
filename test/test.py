@@ -118,10 +118,17 @@ if not hasattr(asyncio, "ThreadSafeFlag"):
 
     setattr(asyncio, "ThreadSafeFlag", _ThreadSafeFlagShim)
 
-# Make microharp/ importable.
+# Make the package in src/ importable as `microharp`.
+import importlib.util
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, ROOT)
+SRC = os.path.join(os.path.dirname(HERE), "src")
+_spec = importlib.util.spec_from_file_location(
+    "microharp", os.path.join(SRC, "__init__.py"), submodule_search_locations=[SRC]
+)
+_pkg = importlib.util.module_from_spec(_spec)
+sys.modules["microharp"] = _pkg
+_spec.loader.exec_module(_pkg)
 
 
 # ---- Test scaffolding ------------------------------------------------------
