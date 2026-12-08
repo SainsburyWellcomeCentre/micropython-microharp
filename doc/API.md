@@ -106,12 +106,27 @@ async def writer(reg, payload_mv) -> int | None:
 | `add_task_sequence(states, *, guards, on_timeout)` | N-state mutually-exclusive task sequence with per-state `wait_for` timeouts and gates. |
 | `await run()`                                      | Launch every core task + your event sources + your tasks.                              |
 
+### Dual-core (RP2040 / RP2350)
+
+Run the framework on core 1 and your application on core 0. See
+[ARCHITECTURE.md § Dual-core](ARCHITECTURE.md#dual-core-rp2) for the rules.
+
+| Helper                                                   | Purpose                                                                                                        |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `start_on_core1(setup=None, *, stack_size=16384)`        | Start the loop on core 1 and return. `setup(device)` runs on core 1 first: create transport/UARTs there.       |
+| `add_posted_event(addr, type, *, name, pack, ring_size)` | R/O EVENT register + synchronous `post(value)` safe from core 0 and hard IRQs (one producer, ≤ 24-bit values). |
+| `read_reg(addr)` / `write_reg(addr, data)`               | Copy / overwrite a register's storage atomically with respect to the dispatcher on the other core.             |
+| `core1_error`                                            | The exception that ended the core 1 loop, or `None`.                                                           |
+
+`transport` may be `None` at construction when `setup` assigns `device.transport`.
+Call `bind_pin_event` on core 0: rp2 GPIO IRQs set up on core 1 never fire, so it raises there.
+
 ### Clock access
 
-| Helper            | Purpose                                                     |
-| ----------------- | ----------------------------------------------------------- |
-| `device.clock`    | The `Clock` instance (read `.now()`, subscribe to `.tick`). |
-| `timestamp_now()` | `(seconds, ticks)` — current Harp time.                     |
+| Helper            | Purpose                                                        |
+| ----------------- | -------------------------------------------------------------- |
+| `device.clock`    | The `Clock` instance (read `.now()`, subscribe to `.tick`).    |
+| `timestamp_now()` | `(seconds, ticks)` — current Harp time. Safe from either core. |
 
 ## Payload types
 

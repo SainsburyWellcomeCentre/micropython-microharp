@@ -114,7 +114,7 @@ package.json      mip metadata + dependency declaration
 
 ## Examples
 
-Eight `example_*.py` files in [`example/`](example/) cover the common cases:
+Nine `example_*.py` files in [`example/`](example/) cover the common cases:
 
 | File                           | What it shows                                                                    |
 | ------------------------------ | -------------------------------------------------------------------------------- |
@@ -126,6 +126,7 @@ Eight `example_*.py` files in [`example/`](example/) cover the common cases:
 | `example_button_controller.py` | Button spawns/cancels a worker task — declarative `task=` API.                   |
 | `example_3state_timeout.py`    | Three-state sequence with per-state timeouts and error EVENTs.                   |
 | `example_motor_chain.py`       | Motor-control sequence with chained cancellation and sticky errors.              |
+| `example_dual_core.py`         | RP2: Harp on core 1 (UART), blocking application on core 0 posting EVENTs.       |
 
 ## Port matrix
 

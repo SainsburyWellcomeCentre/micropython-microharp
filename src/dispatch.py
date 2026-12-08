@@ -49,7 +49,7 @@ from .transport import SlabPool
 class Dispatcher:
     """Owns the register bank, slab pool, and TX queue references."""
 
-    __slots__ = ("bank", "clock", "rx_q", "tx_q", "slabs", "default_port", "errors")
+    __slots__ = ("bank", "clock", "rx_q", "tx_q", "slabs", "default_port", "errors", "lock")
 
     def __init__(
         self,
@@ -70,6 +70,10 @@ class Dispatcher:
         # apps that want to publish it in a register.  We deliberately do
         # NOT print, because stdout may be the Harp wire.
         self.errors = 0
+        # Optional `_thread` lock guarding register storage against the
+        # other core (set by HarpDevice.start_on_core1).  Held only around
+        # the synchronous storage copy / store, never across an await.
+        self.lock = None
 
     # ---- helpers ---------------------------------------------------------
 
@@ -102,17 +106,24 @@ class Dispatcher:
         slab_idx = await self.slabs.lease()
         slab = self.slabs.buf(slab_idx)
         # See _send_error: timestamp comes from the caller, not from now().
-        n = encode_into(
-            slab,
-            msg_type,
-            reg.address,
-            port,
-            reg.payload_type,
-            payload=reg.storage,
-            payload_len=len(reg.storage),
-            ts_seconds=secs,
-            ts_ticks=ticks,
-        )
+        lock = self.lock
+        if lock is not None:
+            lock.acquire()
+        try:
+            n = encode_into(
+                slab,
+                msg_type,
+                reg.address,
+                port,
+                reg.payload_type,
+                payload=reg.storage,
+                payload_len=len(reg.storage),
+                ts_seconds=secs,
+                ts_ticks=ticks,
+            )
+        finally:
+            if lock is not None:
+                lock.release()
         self.slabs.set_length(slab_idx, n)
         await self.tx_q.put(slab_idx)
 
@@ -179,7 +190,12 @@ class Dispatcher:
             if reg.on_write is not None:
                 err = await reg.on_write(reg, payload_mv)
             else:
+                lock = self.lock
+                if lock is not None:
+                    lock.acquire()
                 reg.storage[:] = payload_mv
+                if lock is not None:
+                    lock.release()
             # Timestamp after write completes — reply carries write-done time.
             secs, ticks = self.clock.now()
             muted = self._replies_muted()

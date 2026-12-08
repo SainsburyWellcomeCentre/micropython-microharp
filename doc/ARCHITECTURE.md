@@ -137,6 +137,82 @@ auto-clears the DUMP bit (Device.md §Request-Reply).
 `OP_MODE` to STANDBY on DTR-high (host opens the port), so the host
 never sees stale events from a previous session.
 
+## Dual-core (RP2)
+
+On RP2040 / RP2350, `device.start_on_core1(setup)` runs the framework on
+core 1 and returns, leaving core 0 to the application. The rp2 port runs
+`_thread` on core 1 **without a GIL**, so the two cores truly run in
+parallel and nothing shared between them is protected implicitly. The
+design: core 1 owns the whole framework, and core 0 uses a small
+cross-core API.
+
+**Core 1 owns:** the asyncio loop, dispatcher, TX/RX, sync, LED,
+heartbeat, every register handler, every `@device.task`, and the UARTs
+created in `setup` (a UART's IRQ is serviced by the core that constructed
+it).
+
+**Pins are bound on core 0.** On rp2 the GPIO bank interrupt is enabled
+only in core 0's NVIC. A `pin.irq()` made on core 1 routes the pin to
+core 1, where it never fires (verified on MicroPython 1.29, RP2350), so
+`bind_pin_event` raises if called there. Core 0's IRQ only timestamps
+the edge and pushes it onto the ring; core 1 encodes and sends it.
+
+**Core 0 may use:**
+
+| API                                   | Why it is safe                                                            |
+| ------------------------------------- | ------------------------------------------------------------------------- |
+| `post(value)` from `add_posted_event` | Lock-free single-producer ring + `ThreadSafeFlag`, drained on core 1.     |
+| `read_reg` / `write_reg`              | Take `device.reg_lock`, which the dispatcher holds while copying/storing. |
+| `timestamp_now()` / `clock.now()`     | Read-only, seqlock-consistent clock read (see below).                     |
+| `core1_error`                         | Plain attribute, set if the loop dies.                                    |
+
+**Core 0 must not:**
+
+- **Create module globals once core 1 is running.** Put the application
+  loop in a function. Without a GIL, inserting a global can resize a
+  module's dict while core 1 is looking up a name in it. Core 1's tasks
+  defined in that module then die with a spurious `NameError` (seen on
+  hardware with core 0 code at module level). Reassigning existing
+  globals is fine.
+- Use asyncio at all: the loop's state is module-global and belongs to
+  core 1.
+- Call `emit()` or `bind_event_register` closures (they touch the slab
+  pool and queues), or write `reg.storage` directly.
+
+Supporting changes:
+
+- **Clock seqlock.** `now()` used to re-anchor `(_seconds, _epoch_us)`
+  as a side effect, and two cores doing that could tear the pair (a
+  ±1 s timestamp jump). Reads are now pure: the anchor is written only
+  by `apply_sync`, `set_seconds`, and `maintain()` (called by
+  `second_ticker`), all on core 1, under an odd/even sequence counter.
+  Readers retry if a write was in progress.
+- **Mailbox.** MicroPython runs `micropython.schedule` callbacks only on
+  the main thread (core 0, verified on hardware), so the `TaskSequence` / `bind_pin_event(task=)`
+  path would have started tasks on core 0 against core 1's loop. In
+  dual-core mode `device.mailbox` instead pushes `(fn_id, arg)` onto a
+  ring drained by a core 1 task.
+
+Limits to be aware of:
+
+- **Prefer `UartTransport`.** USB (TinyUSB and the `usb.device.cdc`
+  driver callbacks) is serviced on core 0, so with `CdcTransport` a busy
+  core 0 stalls Harp traffic.
+- **Reply latency.** Both cores share the flash XIP cache, the bus and
+  the allocator, so core 0's activity slows core 1. In `hw_dual_core.py`
+  (RP2350 at 150 MHz, in-memory transport) a READ round trip took
+  4.3 ms single-core, and on dual-core: 5.6 ms mean / 6.8 ms worst with
+  core 0 napping, 5.5 / 7.7 ms with core 0 churning the GC, and
+  7.0 / 23 ms with core 0 spinning in a tight loop. Sleep, don't spin.
+  Event timestamps are unaffected because they are captured in the IRQ.
+- **Cross-core wake-up.** A `ThreadSafeFlag` set on core 0 wakes a core 1
+  task in about 270 µs (median, 340 µs worst).
+- **Flash writes pause the other core.** NVM saves (core 1) briefly
+  freeze core 0.
+- RP2 only: ESP32 and STM32 threads run under a GIL.
+
+On-device checks: [`test/hw_dual_core.py`](../test/hw_dual_core.py) (see [TESTING.md](TESTING.md)).
+
 ---
 
 ## Performance

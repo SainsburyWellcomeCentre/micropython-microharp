@@ -292,17 +292,79 @@ def _convert_to_harp_ts(clock: Clock, t_irq_us: int):
     register directly via viper; elsewhere it's `time.ticks_us`.  The IRQ
     helpers below take care of using the right source.
     """
-    # Reach into clock fields directly — saves a call back into _compute.
-    epoch = clock._epoch_us
-    secs0 = clock._seconds
-    delta = time.ticks_diff(t_irq_us, epoch)
-    if delta < 0:
-        delta = 0
-    if delta >= 1_000_000:
-        extra = delta // 1_000_000
-        rem = delta - extra * 1_000_000
-        return (secs0 + extra) & 0xFFFFFFFF, rem >> 5  # // 32
-    return secs0, delta >> 5
+    # Seqlock-consistent read of the clock anchor (see Clock.ts_at).
+    return clock.ts_at(t_irq_us)
+
+
+# ---------------------------------------------------------------------------
+# Mailbox: defer `fn(arg)` out of IRQ context onto the asyncio loop
+# ---------------------------------------------------------------------------
+
+try:
+    from machine import disable_irq as _disable_irq, enable_irq as _enable_irq
+except ImportError:  # CPython test harness
+
+    def _disable_irq():
+        return 0
+
+    def _enable_irq(_state):
+        pass
+
+
+class Mailbox:
+    """Hard-IRQ-safe deferral of `fn(arg)` calls to a safe context.
+
+    Single-core (default): `call()` is `micropython.schedule(fn, arg)`.
+
+    Dual-core (`via_loop = True`, set by `HarpDevice.start_on_core1`):
+    MicroPython runs scheduled callbacks only on the main thread (core 0)
+    — but the asyncio loop lives on core 1, so a scheduled
+    `asyncio.create_task` would corrupt it.  Instead `call()` pushes
+    `(fn_id, arg)` onto a ring and sets a ThreadSafeFlag; `run()` (a
+    core 1 task) pops and calls `fn(arg)`.
+
+    `arg` must be a small non-negative int (< 2**24).  Pushes are made
+    atomic against same-core IRQs; two producers on *different* cores
+    pushing in the same instant can lose one request.
+    """
+
+    __slots__ = ("_fns", "_ring", "_push", "_flag", "_set", "_schedule", "via_loop")
+
+    def __init__(self, size: int = 16):
+        self._fns = []
+        self._ring = _IrqRing(size)
+        self._push = self._ring.push_irq
+        self._flag = asyncio.ThreadSafeFlag()
+        self._set = self._flag.set
+        self._schedule = getattr(micropython, "schedule", None)
+        self.via_loop = False
+
+    def register(self, fn) -> int:
+        """Register `fn(arg)`; returns its id.  Call before run starts."""
+        self._fns.append(fn)
+        return len(self._fns) - 1
+
+    def call(self, fn_id: int, arg: int):
+        """Hard-IRQ-safe, allocation-free.  Defers `fn(arg)`."""
+        if self.via_loop:
+            st = _disable_irq()
+            self._push(fn_id, arg)
+            _enable_irq(st)
+            self._set()
+        else:
+            self._schedule(self._fns[fn_id], arg)
+
+    async def run(self):
+        pop = self._ring.pop
+        fns = self._fns
+        wait = self._flag.wait
+        while True:
+            await wait()
+            while True:
+                entry = pop()
+                if entry is None:
+                    break
+                fns[entry[0]](entry[1])
 
 
 # ---------------------------------------------------------------------------
@@ -338,9 +400,21 @@ class TaskSequence:
     uses to emit an error EVENT), then performs the reset.
     """
 
-    __slots__ = ("_states", "_guards", "_on_timeout", "_cur_state", "_cur_task", "_schedule", "_apply_bound")
+    __slots__ = (
+        "_states",
+        "_guards",
+        "_on_timeout",
+        "_cur_state",
+        "_cur_task",
+        "_schedule",
+        "_apply_bound",
+        "_mailbox",
+        "_fid",
+        "_idx",
+        "_names",
+    )
 
-    def __init__(self, states, *, guards=None, on_timeout=None):
+    def __init__(self, states, *, guards=None, on_timeout=None, mailbox=None):
         norm = {}
         for name, val in states.items():
             if val is None:
@@ -354,14 +428,25 @@ class TaskSequence:
         self._on_timeout = on_timeout
         self._cur_state = None
         self._cur_task = None
-        import micropython
-
-        self._schedule = micropython.schedule
+        self._schedule = getattr(micropython, "schedule", None)
         self._apply_bound = self._apply
+        # Dual-core path: state names travel through the mailbox ring as
+        # small ints.  Index 0 is None (idle); unknown names map to it.
+        self._mailbox = mailbox
+        self._names = [None] + [n for n in norm if n is not None]
+        self._idx = {n: i for i, n in enumerate(self._names)}
+        self._fid = mailbox.register(self._apply_idx) if mailbox is not None else -1
 
     def __call__(self, state_name):
-        # Hard-IRQ-safe: one schedule call, no allocs, no asyncio touch.
-        self._schedule(self._apply_bound, state_name)
+        # Hard-IRQ-safe: one schedule / ring push, no allocs, no asyncio touch.
+        mb = self._mailbox
+        if mb is not None and mb.via_loop:
+            mb.call(self._fid, self._idx.get(state_name, 0))
+        else:
+            self._schedule(self._apply_bound, state_name)
+
+    def _apply_idx(self, idx):
+        self._apply(self._names[idx])
 
     def _apply(self, state_name):
         g = self._guards.get(state_name)

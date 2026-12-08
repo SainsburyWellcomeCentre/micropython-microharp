@@ -829,6 +829,162 @@ check(core2[5] == [1, 1, 1], "every reset action rebooted once")
 
 
 # ===========================================================================
+# Dual-core support: seqlocked Clock, Mailbox, posted events, register lock
+# ===========================================================================
+print("Testing: Dual-core support")
+import threading
+from microharp.clock import _ticks_us as _tus
+from microharp.events import Mailbox, TaskSequence
+from microharp.device import HarpDevice
+from microharp.registers import EVENT
+
+# ---- Clock: readers never move the anchor; maintain() does ------------------
+c = Clock()
+c._store(100, _t.ticks_add(_tus(), -3_500_000))
+seq0 = c._seq[0]
+check(c.now()[0] == 103, "now() counts whole seconds past a stale anchor")
+check(c._seconds == 100 and c._seq[0] == seq0, "now() leaves the anchor untouched")
+c.maintain()
+check(c._seconds == 103 and c._seq[0] == seq0 + 2, "maintain() re-anchors under the seqlock")
+check(c.now()[0] == 103, "now() unchanged by maintain()")
+
+# ---- Clock: a re-anchor landing mid-read is detected and retried ------------
+# CPython threads can't switch inside the reader's two-field window, so
+# simulate the other core instead: reading `_seconds` triggers a complete
+# writer re-anchor to an equivalent pair (s-1, e-1 s) before `_epoch_us`
+# is read.  Without the seqlock the reader would pair s with e-1 s and
+# jump forward by one second.
+class _RacyClock(Clock):
+    __slots__ = ("_racing",)
+
+    @property
+    def _seconds(self):  # type: ignore[override]
+        v = Clock._seconds.__get__(self)  # type: ignore[attr-defined]
+        if self._racing:
+            self._racing -= 1
+            e = Clock._epoch_us.__get__(self)  # type: ignore[attr-defined]
+            self._store(v - 1, _t.ticks_add(e, -1_000_000))
+        return v
+
+    @_seconds.setter
+    def _seconds(self, v):
+        Clock._seconds.__set__(self, v)  # type: ignore[attr-defined]
+
+
+rc = _RacyClock()
+rc._racing = 0
+rc.set_seconds(1000)
+s_ref, t_ref = rc.now()
+rc._racing = 1
+s_got, t_got = rc.now()
+jump = (s_got * 31250 + t_got) - (s_ref * 31250 + t_ref)
+check(rc._racing == 0 and 0 <= jump < 31250 // 2, "seqlock: mid-read re-anchor retried, no 1 s jump (%d)" % jump)
+
+# ---- Mailbox ----------------------------------------------------------------
+
+
+async def _spin(coro, n=4):
+    t = asyncio.ensure_future(coro)
+    for _ in range(n):
+        await asyncio.sleep(0)
+    t.cancel()
+
+
+mb = Mailbox()
+got = []
+fid = mb.register(got.append)
+mb.via_loop = True
+mb.call(fid, 7)
+mb.call(fid, 9)
+run(_spin(mb.run()))
+check(got == [7, 9], "Mailbox(via_loop): calls run in order on the loop")
+
+# ---- TaskSequence through the mailbox ----------------------------------------
+mb = Mailbox()
+mb.via_loop = True
+_log = []
+
+
+async def _state_a():
+    _log.append("A")
+    await asyncio.sleep(10)
+
+
+seqn = TaskSequence({"A": _state_a, "B": None}, mailbox=mb)
+
+
+async def _drive(name):
+    seqn(name)
+    await _spin(mb.run(), 6)
+
+
+run(_drive("A"))
+check(seqn._cur_state == "A" and _log == ["A"], "TaskSequence via mailbox → enters A, starts task")
+_task_a = seqn._cur_task
+run(_drive("B"))
+check(seqn._cur_state == "B" and _task_a.done(), "TaskSequence via mailbox → B cancels A")  # type: ignore[union-attr]
+run(_drive("nope"))
+check(seqn._cur_state is None, "TaskSequence via mailbox → unknown state goes idle")
+
+# ---- add_posted_event --------------------------------------------------------
+dev = HarpDevice(None)
+post = dev.add_posted_event(40, PT_U16, name="Level")
+reg40 = dev.bank.get(40)
+check(reg40 is not None and reg40.access == READ_ONLY | EVENT and reg40.name == "Level", "posted event register")
+opd = dev.bank.get(R_OPERATION_CONTROL)
+opd.storage[0] = (opd.storage[0] & ~OP_OP_MODE_MASK) | OP_OP_MODE_ACTIVE  # type: ignore[union-attr]
+post(0x1234)
+run(_spin(dev._event_sources[-1].run()))
+check(drain(dev.slabs, dev.tx_q) == [(MSG_EVENT, 40, b"\x34\x12")], "post(0x1234) → U16 EVENT")
+post32 = dev.add_posted_event(41, PT_U32)
+post32(0xABCDEF)
+run(_spin(dev._event_sources[-1].run()))
+check(drain(dev.slabs, dev.tx_q) == [(MSG_EVENT, 41, b"\xef\xcd\xab\x00")], "U32 posted event keeps 4-byte width")
+try:
+    dev.add_posted_event(42, PT_FLOAT)
+    check(False, "float posted event rejected")
+except ValueError:
+    check(True, "float posted event rejected")
+
+# ---- read_reg / write_reg / dispatcher under reg_lock ------------------------
+dev.reg_lock = threading.Lock()
+dev.dispatcher.lock = dev.reg_lock
+dev.add_register(43, PT_U16, access=READ_WRITE, name="Setpoint")
+dev.write_reg(43, 0xBEEF)
+check(dev.read_reg(43) == b"\xef\xbe" and not dev.reg_lock.locked(), "write_reg/read_reg under lock")
+try:
+    dev.write_reg(43, b"\x01")
+    check(False, "write_reg length mismatch rejected")
+except ValueError:
+    check(True, "write_reg length mismatch rejected")
+r = run(_request(dev.dispatcher, dev.slabs, dev.tx_q, MSG_WRITE, 43, PT_U16, b"\x01\x02"))
+check(r == [(MSG_WRITE, 43, b"\x01\x02")] and not dev.reg_lock.locked(), "dispatcher WRITE/reply with lock")
+check(dev.read_reg(43) == b"\x01\x02", "dispatcher WRITE visible to read_reg")
+
+# ---- run() / start_on_core1 ---------------------------------------------------
+try:
+    run(HarpDevice(None).run())
+    check(False, "run() without transport raises")
+except ValueError:
+    check(True, "run() without transport raises")
+
+dev2 = HarpDevice(None)
+
+
+def _bad_setup(d):
+    raise RuntimeError("boom")
+
+
+dev2.start_on_core1(_bad_setup, stack_size=0)
+for _ in range(200):
+    if dev2.core1_error is not None:
+        break
+    _t.sleep(0.005)
+check(isinstance(dev2.core1_error, RuntimeError), "start_on_core1: setup exception kept in core1_error")
+check(dev2.mailbox.via_loop and dev2.dispatcher.lock is dev2.reg_lock, "start_on_core1: dual-core wiring")
+
+
+# ===========================================================================
 print()
 print("Summary: %d pass, %d fail" % (ok, fail))
 sys.exit(0 if fail == 0 else 1)

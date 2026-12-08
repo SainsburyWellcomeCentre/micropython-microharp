@@ -72,7 +72,8 @@ from .transport import (
     DEFAULT_SLAB_SIZE,
 )
 from .dispatch import Dispatcher, dispatch_task
-from .events import EventSource
+from .events import EventSource, Mailbox
+from .framing import payload_elem_size
 from .led import led_task
 from .heartbeat import heartbeat_task
 
@@ -83,6 +84,20 @@ from machine import Pin, UART
 # to distinguish "this key is absent → no transition" from "this key maps to None →
 # transition to the idle state".  Module-private; users never see it.
 _NO_TRANSITION = object()
+
+
+def _core_num() -> int:
+    """Index of the calling core on RP2 (SIO CPUID), else 0."""
+    try:
+        import sys
+
+        if sys.platform == "rp2":
+            from machine import mem32
+
+            return mem32[0xD0000000]  # SIO CPUID — same address on RP2040 / RP2350
+    except Exception:
+        pass
+    return 0
 
 
 def _semver(v) -> tuple:
@@ -97,7 +112,9 @@ class HarpDevice:
     ----------
     transport :
         Any object exposing `read_some(buf) -> int` and `write(mv) -> None`
-        (CdcTransport, UartTransport, or your own).
+        (CdcTransport, UartTransport, or your own).  May be None if it is
+        assigned to `device.transport` before run() (e.g. in the
+        `start_on_core1` setup, so its IRQ lands on core 1).
     sync_uart : machine.UART | None
         UART receiving 100 kbaud Harp sync packets.  None disables sync.
     led_pin : machine.Pin | None
@@ -125,7 +142,7 @@ class HarpDevice:
 
     def __init__(
         self,
-        transport: StreamTransport,
+        transport: StreamTransport | None,
         *,
         sync_uart: UART | None = None,
         led_pin: Pin | None = None,
@@ -188,16 +205,16 @@ class HarpDevice:
         self._user_tasks = []  # list of coroutines or factories
         self._event_sources = []  # list of EventSource instances
 
-        # If the transport is a CdcTransport that exposes set_line_state_cb,
-        # wire it up so the device drops to STANDBY on DTR-high.  This
-        # prevents the host from receiving stale events from a previous
-        # session — pattern adopted from microharp v2.
-        try:
-            cdc_iface = getattr(transport, "_s", None)
-            if cdc_iface is not None and hasattr(cdc_iface, "set_line_state_cb"):
-                cdc_iface.set_line_state_cb(self._line_state_cb)
-        except Exception:
-            pass
+        # IRQ → asyncio deferral (micropython.schedule single-core, a ring
+        # drained on core 1 in dual-core mode).
+        self.mailbox = Mailbox()
+        # Dual-core state, set by start_on_core1().
+        self.reg_lock = None
+        self.core1_error = None
+
+        # A CdcTransport exposing set_line_state_cb is hooked up in run()
+        # so the device drops to STANDBY on DTR-high (no stale events from
+        # a previous session) — pattern adopted from microharp v2.
 
     def _line_state_cb(self, line_state: int):
         """Called by the CDC stack on DTR/RTS state change.
@@ -482,6 +499,12 @@ class HarpDevice:
         """
         from .framing import PT_U8
 
+        # rp2 enables the GPIO bank interrupt only in core 0's NVIC, but a
+        # pin.irq() made on core 1 routes the pin to core 1 — where it then
+        # never fires (verified on MicroPython 1.29 / RP2350).  Fail loudly.
+        if _core_num() != 0:
+            raise RuntimeError("bind_pin_event: call on core 0 (rp2 GPIO IRQs set up on core 1 never fire)")
+
         if payload_type is None:
             payload_type = PT_U8
 
@@ -549,8 +572,6 @@ class HarpDevice:
             _task_hook = _sequence_hook
 
         elif task is not None:
-            import micropython
-
             _factory = task
             _active = active_level
             _state = [None]  # 1-cell mutable holder for the live Task
@@ -566,10 +587,13 @@ class HarpDevice:
                         cur.cancel()
                     _st[0] = None
 
-            _schedule = micropython.schedule
+            # Mailbox.call = micropython.schedule on one core; a ring drained
+            # by a core-1 task in dual-core mode (see start_on_core1).
+            _call = self.mailbox.call
+            _fid = self.mailbox.register(_sequence_cb)
 
-            def _schedule_hook(level, _s=_schedule, _lc=_sequence_cb):
-                _s(_lc, level)
+            def _schedule_hook(level, _c=_call, _id=_fid):
+                _c(_id, level)
 
             _task_hook = _schedule_hook
 
@@ -763,7 +787,7 @@ class HarpDevice:
         """
         from .events import TaskSequence
 
-        return TaskSequence(states, guards=guards, on_timeout=on_timeout)
+        return TaskSequence(states, guards=guards, on_timeout=on_timeout, mailbox=self.mailbox)
 
     def timestamp_now(self):
         """`(seconds, ticks)` pair — current Harp time.  Allocates a tuple."""
@@ -793,11 +817,155 @@ class HarpDevice:
         return coro_or_factory
 
     # ------------------------------------------------------------------
+    # Dual-core (RP2): framework on core 1, application on core 0
+    # ------------------------------------------------------------------
+
+    def add_posted_event(self, address: int, payload_type: int, *, name: str = "", pack=None, ring_size: int = 16):
+        """Create a `READ_ONLY | EVENT` register and return a synchronous
+        `post(value)` function that is safe to call from the *other core*
+        (and from hard IRQs).
+
+        `post` timestamps the event at the call and pushes it onto a
+        lock-free single-producer ring drained on the framework's core —
+        unlike `emit()` / `bind_event_register()`, which touch asyncio
+        and must only run on the core that owns the loop.  One producer
+        per register: don't call the same `post` from two contexts that
+        can preempt each other.
+
+        Values are masked to 24 bits (fine for U8/S8/U16/S16; U32/S32
+        carry the low 24 bits).  The default `pack` writes the register's
+        element width little-endian; pass your own
+        `pack(word, scratch) -> n` for other layouts.  `post` does not
+        touch register storage — use `write_reg` if READs should see it.
+        """
+        if pack is None:
+            size = payload_elem_size(payload_type)
+            if size > 4 or (payload_type & 0x40):
+                raise ValueError("add_posted_event: integer types up to 32 bits only (pass pack=)")
+
+            def pack(word, scratch, _n=size):
+                for i in range(_n):
+                    scratch[i] = (word >> (8 * i)) & 0xFF
+                return _n
+
+        existing = self.bank.get(address)
+        src = self.add_event_source(address, payload_type, pack=pack, ring_size=ring_size)
+        reg = self.bank.get(address)
+        if existing is None and name and reg is not None:
+            reg.name = name
+        return src.emit
+
+    def read_reg(self, address: int) -> bytes:
+        """Copy of a register's storage, consistent against the dispatcher
+        on the other core (takes `reg_lock` when running dual-core)."""
+        reg = self.bank.get(address)
+        if reg is None:
+            raise ValueError("no register at %d" % address)
+        lock = self.reg_lock
+        if lock is not None:
+            lock.acquire()
+        try:
+            return bytes(reg.storage)
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def write_reg(self, address: int, data):
+        """Overwrite a register's storage (bytes-like of the exact length,
+        or a scalar packed per the register's type) without the dispatcher
+        on the other core seeing a half-written value.  Sends no event."""
+        reg = self.bank.get(address)
+        if reg is None:
+            raise ValueError("no register at %d" % address)
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            from .framing import _pack_value
+
+            data = _pack_value(data, reg.payload_type)
+        if len(data) != len(reg.storage):
+            raise ValueError("register %d holds %d bytes" % (address, len(reg.storage)))
+        lock = self.reg_lock
+        if lock is not None:
+            lock.acquire()
+        try:
+            reg.storage[:] = data
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def start_on_core1(self, setup=None, *, stack_size: int = 16 * 1024):
+        """Run the framework on core 1 (RP2040 / RP2350) and return at once,
+        leaving the calling core (core 0) free for application code.
+
+        `setup(device)`, if given, runs *on core 1* before the loop starts.
+        Create the transport and sync UART there: a UART's IRQ is serviced
+        by the core that constructed it.  Bind pins (`bind_pin_event`) on
+        core 0 instead — rp2 GPIO IRQs set up on core 1 never fire; their
+        events still reach core 1 through the IRQ ring::
+
+            def setup(dev):
+                dev.transport = UartTransport(UART(0, 1_000_000, tx=Pin(0), rx=Pin(1)))
+                dev.sync_uart = UART(1, 100_000, rx=Pin(5))
+
+            device = HarpDevice(None, who_am_i=1234)
+            device.bind_pin_event(Pin(14, Pin.IN, Pin.PULL_UP), address=32, ...)
+            def app():               # core 0: plain blocking code, no asyncio
+                while True:
+                    post_value(adc.read_u16() >> 8)
+                    time.sleep_ms(10)
+
+            device.start_on_core1(setup)
+            app()
+
+        Rules for code on core 0 (see doc/ARCHITECTURE.md, Dual-core):
+          * Run it inside a function, and create no new module globals
+            once core 1 is running: without a GIL, inserting a global can
+            resize the module dict while core 1 looks up a name in it
+            (a spurious NameError kills the loop — seen on hardware).
+          * No asyncio — the event loop belongs to core 1.
+          * Bind pins (`bind_pin_event`) here, before or after start.
+          * Talk to the framework only via `post` functions from
+            `add_posted_event`, `read_reg` / `write_reg`, and
+            `timestamp_now()`.  Never `emit()` / `bind_event_register`.
+          * Register handlers (`on_read` / `on_write`) and `@device.task`
+            coroutines run on core 1.
+
+        If the loop dies, the exception is kept in `device.core1_error`.
+        """
+        import _thread
+
+        self.reg_lock = _thread.allocate_lock()
+        self.dispatcher.lock = self.reg_lock
+        self.mailbox.via_loop = True
+        self.core1_error = None
+
+        def _core1_main():
+            try:
+                if setup is not None:
+                    setup(self)
+                asyncio.run(self.run())
+            except BaseException as e:  # noqa: B036 — report, don't vanish
+                self.core1_error = e
+
+        if stack_size:
+            _thread.stack_size(stack_size)
+        _thread.start_new_thread(_core1_main, ())
+
+    # ------------------------------------------------------------------
     # Run
     # ------------------------------------------------------------------
 
     async def run(self):
         """Launch all core tasks + event sources + user tasks."""
+        if self.transport is None:
+            raise ValueError("HarpDevice has no transport (set device.transport)")
+        # A transport assigned after __init__ (e.g. in a start_on_core1
+        # setup) still gets the DTR → STANDBY hook.
+        try:
+            cdc_iface = getattr(self.transport, "_s", None)
+            if cdc_iface is not None and hasattr(cdc_iface, "set_line_state_cb"):
+                cdc_iface.set_line_state_cb(self._line_state_cb)
+        except Exception:
+            pass
         # All registers exist now: restore NONVOLATILE values from NVM and
         # publish the boot source (BOOT_EE / BOOT_DEF) in R_RESET_DEV.
         apply_boot_state(self.bank, self.nvm)
@@ -814,6 +982,8 @@ class HarpDevice:
             tasks.append(sync_task(self.sync_uart, self.clock))
         if self.led_pin is not None:
             tasks.append(led_task(self.led_pin, self.clock, self.bank))
+        if self.mailbox.via_loop:
+            tasks.append(self.mailbox.run())
         for src in self._event_sources:
             tasks.append(src.run())
         for ut in self._user_tasks:

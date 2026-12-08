@@ -61,3 +61,18 @@ pip install pyserial
 python test/benchmark.py --port COM8          # Windows
 python3 test/benchmark.py --port /dev/ttyACM0 # Linux/macOS
 ```
+
+## Dual-core checks on an RP2 board
+
+[`test/hw_dual_core.py`](test/hw_dual_core.py) runs on the board itself (no
+Harp host needed). Core 1 runs a real `HarpDevice` over an in-memory
+transport, and core 0 drives it. The script checks request/reply, posted
+events, `read_reg`/`write_reg`, pin IRQ → `TaskSequence` via the mailbox,
+and the clock seqlock under a racing writer, then prints the reply latency.
+It makes edges on `TEST_PIN` (GP14) by switching only the internal pulls;
+change it if your board uses that GPIO.
+
+```bash
+mpremote cp -r src/ :lib/microharp
+mpremote run test/hw_dual_core.py
+```

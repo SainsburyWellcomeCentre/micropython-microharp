@@ -110,6 +110,10 @@ def _decode_sync_seconds(buf):
 # physical second boundary the master broadcasted.
 SYNC_OFFSET_US = const(672)
 
+# Readers re-anchor the clock themselves only once the anchor is this
+# stale (2**28 us ≈ 268 s), i.e. when nothing calls `Clock.maintain()`.
+_RENORM_US = const(268_435_456)
+
 
 class TickBroadcaster:
     """Per-subscriber asyncio.Event broadcaster.
@@ -139,14 +143,24 @@ class Clock:
     All public methods are non-blocking and allocation-free in steady state.
 
     Threading:
-        `apply_sync()` is called only from the asyncio sync_task.
-        `now()` / `now_into()` may be called from any asyncio task.
-        `_arm_irq_capture()` exposes a buffer the hard IRQ writes to.
+        Writers — `apply_sync()`, `set_seconds()`, `maintain()` — must all
+        run on the core that owns the asyncio loop (they do: sync_task,
+        the dispatcher, and second_ticker).  They publish the
+        `(_seconds, _epoch_us)` anchor pair under a seqlock (`_seq`, odd
+        while a write is in progress).
+
+        Readers — `now()`, `now_into()`, `ts_at()` — never write the
+        anchor (except for a far-overdue fallback re-anchor when nothing
+        calls `maintain()`), so they are safe to call from the *other*
+        core while the framework runs on core 1.  Do not call them from
+        a hard IRQ on the owner core: a reader that preempts a writer
+        gives up after a few retries and may see a torn pair.
     """
 
     __slots__ = (
         "_seconds",  # seconds value at _epoch_us
         "_epoch_us",  # ticks_us() at the start of `_seconds`
+        "_seq",  # array.array('I', [n]) — seqlock counter, odd = write in progress
         "_synced",
         "_last_sync_us",
         "_unsync_timeout_us",
@@ -166,6 +180,7 @@ class Clock:
 
         self._seconds = 0
         self._epoch_us = _ticks_us()
+        self._seq = array.array("I", [0])
         self._synced = False
         self._last_sync_us = 0
         self._unsync_timeout_us = unsync_timeout_ms * 1000
@@ -198,26 +213,60 @@ class Clock:
         secs, ticks = self._compute()
         struct.pack_into("<IH", out, offset, secs & 0xFFFFFFFF, ticks & 0xFFFF)
 
-    @_native
     def _compute(self):
-        # `time.ticks_diff` and the fast `_ticks_us()` are C-implemented;
-        # the Python-level cost here is the arithmetic and tuple return.
-        # Replacing divmod with two ops avoids one bytecode and one
-        # tuple-unpack on the hot fast-path branch.
-        #
-        # Advance the epoch by whole elapsed seconds so (now - _epoch_us)
-        # always stays < 1 s.  Without this, ticks_diff() wraps negative
-        # once the anchor is > 2**29 us (~536.9 s) old.
-        delta_us = time.ticks_diff(_ticks_us(), self._epoch_us)
+        return self.ts_at(_ticks_us())
+
+    @_native
+    def ts_at(self, t_us: int):
+        """Translate a `_ticks_us()` value into Harp `(seconds, ticks)`.
+
+        Read-only and seqlock-consistent — safe from either core.  `t_us`
+        must not be more than ~268 s away from the anchor; `maintain()`
+        (driven by second_ticker) keeps the anchor within ~1 s of now.
+        """
+        seq = self._seq
+        # Seqlock read.  Bounded retries: a reader that preempted the
+        # writer on the same core (hard IRQ) would otherwise spin forever.
+        # Real writers run ≤ ~5×/s, so a cross-core reader needs at most
+        # one retry; 64 only matters under a pathological writer.
+        tries = 0
+        while True:
+            s0 = seq[0]
+            secs = self._seconds
+            epoch = self._epoch_us
+            if (not (s0 & 1) and seq[0] == s0) or tries >= 64:
+                break
+            tries += 1
+        delta_us = time.ticks_diff(t_us, epoch)
         if delta_us < 0:
             delta_us = 0
         if delta_us >= 1_000_000:
+            if delta_us >= _RENORM_US:
+                # Nobody is calling maintain() (bare Clock, no
+                # second_ticker): fall back to re-anchoring here so
+                # ticks_diff never wraps (it does at 2**29 us ≈ 537 s).
+                self.maintain()
             extra = delta_us // 1_000_000
-            step = extra * 1_000_000
-            self._seconds = (self._seconds + extra) & 0xFFFFFFFF
-            self._epoch_us = time.ticks_add(self._epoch_us, step)
-            delta_us -= step
-        return self._seconds, delta_us // US_PER_TICK
+            delta_us -= extra * 1_000_000
+            secs = (secs + extra) & 0xFFFFFFFF
+        return secs, delta_us // US_PER_TICK
+
+    # -- anchor writers (owner core only) -------------------------------------
+
+    def _store(self, seconds: int, epoch_us: int):
+        seq = self._seq
+        seq[0] = (seq[0] + 1) & 0xFFFF  # odd → write in progress
+        self._seconds = seconds & 0xFFFFFFFF
+        self._epoch_us = epoch_us
+        seq[0] = (seq[0] + 1) & 0xFFFF  # even → stable
+
+    def maintain(self):
+        """Advance the anchor by whole elapsed seconds so it stays within
+        1 s of now.  Called by `second_ticker`; owner core only."""
+        delta_us = time.ticks_diff(_ticks_us(), self._epoch_us)
+        if delta_us >= 1_000_000:
+            extra = delta_us // 1_000_000
+            self._store(self._seconds + extra, time.ticks_add(self._epoch_us, extra * 1_000_000))
 
     # -- IRQ-side hook -------------------------------------------------------
 
@@ -252,8 +301,7 @@ class Clock:
         offset — useful when measurements show e.g. ~100 µs of consistent
         delay between physical byte arrival and IRQ entry.
         """
-        self._seconds = encoded_seconds & 0xFFFFFFFF
-        self._epoch_us = time.ticks_add(t_first_byte_us, -(SYNC_OFFSET_US + latency_us))
+        self._store(encoded_seconds, time.ticks_add(t_first_byte_us, -(SYNC_OFFSET_US + latency_us)))
         self._last_sync_us = _ticks_us()
         if not self._synced:
             self._synced = True
@@ -279,8 +327,7 @@ class Clock:
         """
         if anchor_us is None:
             anchor_us = _ticks_us()
-        self._seconds = seconds & 0xFFFFFFFF
-        self._epoch_us = time.ticks_add(anchor_us, -latency_us)
+        self._store(seconds, time.ticks_add(anchor_us, -latency_us))
 
     def check_sync_loss(self):
         """Returns True if the synced flag transitioned to False."""
@@ -451,6 +498,9 @@ async def second_ticker(clock: Clock, *, poll_ms: int = 20):
     synced_check_ms = 200
     while True:
         clock.check_sync_loss()
+        # Keep the anchor within 1 s of now so `now()` stays read-only
+        # (and therefore safe to call from the other core).
+        clock.maintain()
 
         if clock.synced:
             # apply_sync owns the tick path while synced.
