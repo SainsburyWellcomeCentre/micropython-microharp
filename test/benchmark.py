@@ -7,21 +7,18 @@ Self-contained — only requires `pyserial`.
 
 Run on Windows:
     pip install pyserial
-    python test/benchmark.py --port COM8
+    python test/benchmark.py --port COM9
 
-Run on Linux/macOS:
-    python3 test/benchmark.py --port /dev/ttyACM0
+Linux example with the secondary CDC on /dev/ttyACM1
+    python3 test/benchmark.py --port /dev/ttyACM1
 
 What it does, in order:
     1.  Open the port and clear any pending bytes.
-    2.  READ each common register; pretty-print the payload.
+    2.  Read the selected common registers and print their payloads.
     3.  Write OperationControl with the DUMP bit and count the replies.
-    4.  Read R_TIMESTAMP_SECOND back-to-back (--read-bench, default 50) and
-        report latency as the difference between consecutive device
-        timestamps (not the PC clock) so USB-driver scheduling jitter
-        doesn't inflate the numbers.  PC round-trip time is shown too.
-    5.  Write R_SERIAL_NUMBER back-to-back (--write-bench, default 50) and
-        measure write-path latency the same way.
+    4.  Measure TimestampSecond reads and validate every reply.
+    5.  Write the current OperationControl value back and check the echo.
+        --batch-size controls the number of requests per host round trip.
     6.  Set OperationControl to Active and listen (--listen, default 5 s),
         printing any heartbeat and event messages that arrive.
 
@@ -141,7 +138,7 @@ def decode_frame(buf: bytes) -> Optional[dict[str, Any]]:
     Frame layout: [type][len][addr][port][pt][ts(6) optional][payload][cs]
     Returns None on length or checksum errors.
     """
-    if len(buf) < 6:
+    if len(buf) < 6 or len(buf) != buf[1] + 2:
         return None
     cs = sum(buf[:-1]) & 0xFF
     if cs != buf[-1]:
@@ -149,6 +146,8 @@ def decode_frame(buf: bytes) -> Optional[dict[str, Any]]:
     pt = buf[4]
     has_ts = bool(pt & PT_HAS_TIMESTAMP)
     if has_ts:
+        if len(buf) < 12:
+            return None
         secs, ticks = struct.unpack_from("<IH", buf, 5)
         po = 11
     else:
@@ -196,9 +195,7 @@ def read_one_frame(ser, deadline):
 def harp_us(reply):
     """Device timestamp expressed in microseconds (secs * 1e6 + ticks * 32).
 
-    Ticks are 32 µs units.  The value wraps at ticks=65535 (~2.1 s), which
-    is far longer than any expected round-trip, so inter-reply deltas are
-    safe to compute without special wrap handling.
+    The tick counter starts over every second at 31,250 ticks.
     """
     return reply["secs"] * 1_000_000 + reply["ticks"] * 32
 
@@ -216,10 +213,8 @@ def request_reply(
     Returns (reply_dict, pc_rtt_seconds).
         pc_rtt_seconds = wall-clock round-trip time measured on the PC.
 
-    For latency benchmarks, prefer computing deltas between consecutive
-    device timestamps (harp_us(reply[i+1]) - harp_us(reply[i])) instead
-    of using this value — the device clock is the authoritative reference
-    and is unaffected by PC-side USB scheduling jitter.
+    Device timestamp intervals also include host and USB scheduling
+    between requests.
 
     Returns (None, None) on timeout.
 
@@ -346,7 +341,7 @@ def banner(s):
 # ---------------------------------------------------------------------------
 
 
-# Deprecated registers — still read for dump compliance but not shown in table.
+# Skip deprecated registers during individual reads. DUMP includes them.
 DEPRECATED = {
     R_HW_VERSION_H,
     R_HW_VERSION_L,
@@ -479,67 +474,64 @@ def _std_us(xs):
     return (sum((x - avg) ** 2 for x in xs) / (len(xs) - 1)) ** 0.5
 
 
-def section_clock_read_benchmark(ser, n=200):
-    """Tight inline send/receive loop.
-
-    The request frame is encoded once outside the loop, and the OS input
-    buffer is drained once before the loop — every per-iteration syscall
-    we save shows up directly in the host-side jitter.
-    """
-    request = encode(MSG_READ, R_TIMESTAMP_SECOND, 255, PT_U32)
-    device_rtts = []
-    pc_rtts = []
-    prev_us = None
+def _benchmark(ser, op, address, pt, payload, n, batch):
+    """Time one write and the complete return transfer, then validate every frame."""
+    if not n:
+        return
+    request = encode(op, address, 255, pt, payload) * batch
+    frame_size = 12 + (pt & 0x0F)
+    expected = frame_size * batch
+    pc_us = []
+    stamps = []
     ser.reset_input_buffer()
-    perf = time.perf_counter
-    write = ser.write
+    for iteration in range(n + 1):  # untimed warm-up
+        start = time.perf_counter()
+        ser.write(request)
+        raw = ser.read(expected)
+        deadline = start + max(1.0, batch * 0.05)
+        while len(raw) < expected and time.perf_counter() < deadline:
+            raw += ser.read(expected - len(raw))
+        elapsed = time.perf_counter() - start
+        if len(raw) != expected:
+            raise RuntimeError(f"Expected {expected} reply bytes, got {len(raw)} on round {iteration}")
+        for offset in range(0, expected, frame_size):
+            reply = decode_frame(raw[offset:offset + frame_size])
+            if (
+                reply is None
+                or reply["msg_type"] != op
+                or reply["address"] != address
+                or reply["port"] != 255
+                or reply["pt"] != (pt | PT_HAS_TIMESTAMP)
+                or reply["ticks"] >= 31_250
+                or (op == MSG_WRITE and reply["payload"] != payload)
+            ):
+                raise RuntimeError(f"Invalid reply on round {iteration}, byte {offset}: {reply}")
+            if iteration:
+                stamps.append(harp_us(reply))
+        if iteration:
+            pc_us.append(elapsed * 1e6)
 
-    for _ in range(n + 1):
-        t0 = perf()
-        write(request)
-        rep = read_one_frame(ser, t0 + 1.0)
-        if rep is None or rep["msg_type"] & MSG_FLAG_ERROR or rep["address"] != R_TIMESTAMP_SECOND:
-            prev_us = None
-            continue
-        rtt = perf() - t0
-        cur_us = harp_us(rep)
-        pc_rtts.append(rtt)
-        if prev_us is not None:
-            device_rtts.append(cur_us - prev_us)
-        prev_us = cur_us
-
-    banner(f"Read latency ({n} round trips)")
-    print(f"  device avg: {_avg_us(device_rtts):.1f} µs  jitter: {_std_us(device_rtts):.1f} µs")
-    print(f"  PC avg:     {_avg_ms(pc_rtts)*1000:.1f} µs  jitter: {_std_us(pc_rtts)*1e6:.1f} µs")
+    name = "Read" if op == MSG_READ else "Write"
+    banner(f"{name} ({n} round trips, {batch} request(s) each)")
+    print(f"  PC round trip: {_avg_us(pc_us):.1f} µs  jitter: {_std_us(pc_us):.1f} µs")
+    print(f"  Throughput:    {batch * 1e6 / _avg_us(pc_us):.0f} validated replies/s")
+    if len(stamps) > 1:
+        print(f"  Device inter-reply interval: {(stamps[-1] - stamps[0]) / (len(stamps) - 1):.1f} µs")
 
 
-def section_clock_write_benchmark(ser, n=50):
-    """Tight inline send/receive loop — see read benchmark for rationale."""
-    request = encode(MSG_WRITE, R_SERIAL_NUMBER, 255, PT_U16, bytes([0, 0]))
-    device_rtts = []
-    pc_rtts = []
-    prev_us = None
-    ser.reset_input_buffer()
-    perf = time.perf_counter
-    write = ser.write
+def section_clock_read_benchmark(ser, n=200, batch=1):
+    _benchmark(ser, MSG_READ, R_TIMESTAMP_SECOND, PT_U32, b"", n, batch)
 
-    for _ in range(n + 1):
-        t0 = perf()
-        write(request)
-        rep = read_one_frame(ser, t0 + 1.0)
-        if rep is None or rep["address"] != R_SERIAL_NUMBER:
-            prev_us = None
-            continue
-        rtt = perf() - t0
-        cur_us = harp_us(rep)
-        pc_rtts.append(rtt)
-        if prev_us is not None:
-            device_rtts.append(cur_us - prev_us)
-        prev_us = cur_us
 
-    banner(f"Write latency ({n} round trips)")
-    print(f"  device avg: {_avg_us(device_rtts):.1f} µs  jitter: {_std_us(device_rtts):.1f} µs")
-    print(f"  PC avg:     {_avg_ms(pc_rtts)*1000:.1f} µs  jitter: {_std_us(pc_rtts)*1e6:.1f} µs")
+def section_clock_write_benchmark(ser, n=50, batch=1):
+    if not n:
+        return
+    # SerialNumber is read-only. Echo the current control byte without
+    # triggering a dump, changing the clock or modifying user registers.
+    rep, _ = request_reply(ser, MSG_READ, R_OPERATION_CONTROL)
+    if not rep or rep["msg_type"] != MSG_READ or len(rep["payload"]) != 1 or rep["payload"][0] & OP_DUMP:
+        raise RuntimeError("Cannot read a stable OperationControl value")
+    _benchmark(ser, MSG_WRITE, R_OPERATION_CONTROL, PT_U8, rep["payload"], n, batch)
 
 
 def section_active_listen(ser, seconds=5.0):
@@ -630,20 +622,23 @@ def _win_timer_resolution_1ms():
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--port", default="COM8" if sys.platform == "win32" else "/dev/ttyACM0")
+    p.add_argument("--port", default="COM9" if sys.platform == "win32" else "/dev/ttyACM0")
     p.add_argument("--baud", type=int, default=1_000_000, help="Ignored over USB CDC; required for UART transport")
     p.add_argument("--read-bench", type=int, default=50)
     p.add_argument("--write-bench", type=int, default=50)
+    p.add_argument("--batch-size", type=int, default=1, help="Requests per timed round trip (1–64)")
     p.add_argument("--listen", type=float, default=5.0, help="Active-mode listen duration, seconds")
-    p.add_argument("--skip-active", action="store_true", help="Don't enter Active mode (for read-only testing)")
+    p.add_argument("--skip-active", action="store_true", help="Skip the Active listen phase. OperationControl writes still run.")
     args = p.parse_args()
+    if not 1 <= args.batch_size <= 64 or min(args.read_bench, args.write_bench) < 0:
+        p.error("Use a batch size of 1–64 and nonnegative round trip counts")
 
     with _win_timer_resolution_1ms(), open_port(args.port, args.baud) as ser:
         try:
             section_read_common(ser)
             section_dump(ser)
-            section_clock_read_benchmark(ser, args.read_bench)
-            section_clock_write_benchmark(ser, args.write_bench)
+            section_clock_read_benchmark(ser, args.read_bench, args.batch_size)
+            section_clock_write_benchmark(ser, args.write_bench, args.batch_size)
             if not args.skip_active:
                 section_active_listen(ser, args.listen)
         except KeyboardInterrupt:

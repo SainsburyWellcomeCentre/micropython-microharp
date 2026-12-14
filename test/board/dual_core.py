@@ -2,17 +2,14 @@
 # pyright: reportAttributeAccessIssue=false, reportMissingImports=false
 """Dual-core hardware checks: framework on core 1, test driver on core 0.
 
-Install the package, then run this file from the host:
+Install the package as described in README.md, then run from the host.
 
-    mpremote cp -r src :lib/microharp
-    mpremote run test/hw_dual_core.py
+    mpremote connect COM8 run test/board/dual_core.py
+    mpremote connect COM8 reset
 
-No Harp host is needed: core 1 runs a real HarpDevice over an in-memory
-transport that core 0 feeds with request frames and drains of replies.
-
-Edges on TEST_PIN are made by switching its internal pull-up / pull-down
-only (never driven as an output), so it is harmless if something is wired
-to it; pick any GPIO your board does not use.
+Core 1 runs a HarpDevice over an in-memory transport. Core 0 supplies
+requests and reads replies. Choose two unused GPIOs for TEST_PIN and
+PROBE_PIN (GP14 and GP15 by default). The test switches their pulls.
 
 Checks:
   1. Platform facts the dual-core design relies on: which core runs
@@ -27,7 +24,7 @@ Checks:
   6. Clock seqlock under a core-1 task re-anchoring as fast as it can:
      raw two-field reads on core 0 tear, `timestamp_now()` never does.
   7. Reply round-trip latency with core 0 busy-polling, napping, and
-     churning the GC (compare: ~4.3 ms single-core on RP2350 @ 150 MHz).
+     churning the GC.
 """
 
 import asyncio
