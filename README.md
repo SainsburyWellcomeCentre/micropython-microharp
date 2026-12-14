@@ -129,7 +129,6 @@ and [Pico 2 board definitions](https://github.com/raspberrypi/pico-sdk/blob/mast
 
 ## Documentation
 
-- [Release notes](CHANGELOG.md) cover changes since v2.3.0 and USB migration.
 - [API reference](doc/API.md) covers registers, data types, storage and the clock.
 - [Transports](doc/TRANSPORTS.md) covers dedicated and buffered CDC, UART and custom streams.
 - [Tasks and events](doc/TASKS.md) covers interrupts, event packing, guards and timeouts.
