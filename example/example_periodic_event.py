@@ -1,74 +1,54 @@
-"""Periodic ADC sampling -> Harp EVENT, driven by a small @device.task.
+"""Sample ADC0 on GP26 at a nominal 10 Hz and publish U16 register 33.
 
-For fixed-rate emission of a register value, the typical pattern is a
-short `@device.task` that reads the sensor, encodes it, and pushes an
-EVENT via `device.emit(...)`.  Timestamp accuracy is bounded only by the
-asyncio wake jitter (~1 ms typical, well below Harp's 32 us tick).
-
-For sub-millisecond sampling (kHz rates), use a `machine.Timer` to call
-the EventSource's `.emit(word)` directly instead -- the timestamp is then
-captured at IRQ time, not at the asyncio wake.
-
-Wiring:
-    ADC pin    : GP26 (ADC0 on RP2040)
-    Sync UART  : UART(1) RX=GP5
-    Status LED : GP25
+A READ samples the ADC on demand. The periodic task also samples in
+Standby. Only Active mode sends events on USB CDC. UART1 RX
+on GP9 accepts optional 100 kbaud clock sync.
 """
 
 import asyncio
-from machine import Pin, UART, ADC
+import time
+from machine import ADC, Pin, UART
 
-from usb.device.cdc import CDCInterface
-import usb.device
+from microharp import HarpDevice, PT_U16
+from microharp.usb_cdc import UsbCdcTransport
 
-from microharp import HarpDevice, CdcTransport, PT_U16, READ_ONLY, EVENT
+REPL = False  # Set True to keep the USB REPL alongside Harp.
 
-ADC_PIN = 26
-LED_PIN = 25
 ADDR_ADC = 33
-SAMPLE_PERIOD_MS = 100  # 10 Hz
-
-adc = ADC(Pin(ADC_PIN))
-
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
+SAMPLE_PERIOD_MS = 100
+adc = ADC(Pin(26))
 
 device = HarpDevice(
-    transport=CdcTransport(cdc),
-    sync_uart=UART(1, baudrate=100_000, bits=8, parity=None, stop=1, rx=Pin(5), timeout=0),
-    led_pin=Pin(LED_PIN, Pin.OUT),
+    transport=UsbCdcTransport(repl=REPL),
+    sync_uart=UART(1, baudrate=100_000, rx=Pin(9), timeout=0),
     who_am_i=1234,
     device_name=b"microharp-adc",
     serial_number=4,
 )
 
-# Declare the register (READ_ONLY | EVENT so hosts can both poll on demand
-# and subscribe to the periodic stream).
-adc_reg = device.add_u16(ADDR_ADC, access=READ_ONLY | EVENT, name="ADC")
+# The posted-event helper packs both bytes and gates events on Active mode.
+post_sample = device.add_posted_event(ADDR_ADC, PT_U16, name="ADC")
 
 
-# Refresh storage from the ADC on every host READ.
-@device.on_read(address=ADDR_ADC, payload_type=PT_U16, name="ADC")
-async def _read_adc(reg):
-    raw = adc.read_u16()
-    reg.storage[0] = raw & 0xFF
-    reg.storage[1] = (raw >> 8) & 0xFF
+@device.on_read(ADDR_ADC, PT_U16)
+async def read_adc(reg):
+    device.write_reg(ADDR_ADC, adc.read_u16())
 
 
-# Periodic emission task.
 @device.task
-async def _adc_stream():
-    payload = bytearray(2)
+async def adc_stream():
+    deadline = time.ticks_ms()
     while True:
         raw = adc.read_u16()
-        payload[0] = raw & 0xFF
-        payload[1] = (raw >> 8) & 0xFF
-        # Update register storage too so on_read is consistent if the
-        # host READs between emissions.
-        adc_reg.storage[0] = payload[0]
-        adc_reg.storage[1] = payload[1]
-        await device.emit(ADDR_ADC, payload, PT_U16)
-        await asyncio.sleep_ms(SAMPLE_PERIOD_MS)
+        post_sample(raw)
+        device.write_reg(ADDR_ADC, raw)
+        deadline = time.ticks_add(deadline, SAMPLE_PERIOD_MS)
+        delay = time.ticks_diff(deadline, time.ticks_ms())
+        if delay <= 0:
+            # Skip missed samples instead of emitting a burst.
+            deadline = time.ticks_add(time.ticks_ms(), SAMPLE_PERIOD_MS)
+            delay = SAMPLE_PERIOD_MS
+        await asyncio.sleep_ms(delay)
 
 
 asyncio.run(device.run())

@@ -1,90 +1,74 @@
-"""Custom @device.task patterns.
+"""Three task patterns on RP2 with USB CDC and optional sync on GP9.
 
-Three of the four task patterns documented in doc/TASKS.md:
-
-  1. Plain background loop -- decorate a no-arg async function.
-  2. Per-second tick -- subscribe to the clock's TickBroadcaster so work
-     lands on a Harp-second boundary, in lockstep with LED + heartbeat.
-  3. Coroutine with arguments -- pass an already-built coroutine object.
-
-Wiring:
-    Sync UART  : UART(1) RX=GP5
-    Status LED : GP25
+The host can read the latest U16 values in Standby or Active mode.
+In Active mode each update also sends an event.
 """
 
 import asyncio
 from machine import Pin, UART
 
-from usb.device.cdc import CDCInterface
-import usb.device
+from microharp import HarpDevice, PT_U16
+from microharp.registers import OP_OP_MODE_ACTIVE, OP_OP_MODE_MASK, R_OPERATION_CONTROL
+from microharp.usb_cdc import UsbCdcTransport
 
-from microharp import HarpDevice, CdcTransport, PT_U16, READ_ONLY, EVENT
+REPL = False  # Set True to keep the USB REPL alongside Harp.
 
-LED_PIN = 25
-ADDR_TICK_COUNT = 34  # plain background loop emits here
-ADDR_PER_SECOND = 35  # per-second tick emits here
-ADDR_ALERT = 36  # threshold watcher emits here
-
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
+ADDR_TICK_COUNT = 34
+ADDR_PER_SECOND = 35
+ADDR_ALERT = 36
 
 device = HarpDevice(
-    transport=CdcTransport(cdc),
-    sync_uart=UART(1, baudrate=100_000, bits=8, parity=None, stop=1, rx=Pin(5), timeout=0),
-    led_pin=Pin(LED_PIN, Pin.OUT),
+    transport=UsbCdcTransport(repl=REPL),
+    sync_uart=UART(1, baudrate=100_000, rx=Pin(9), timeout=0),
     who_am_i=1234,
     device_name=b"microharp-tasks",
     serial_number=5,
 )
 
-device.add_u16(ADDR_TICK_COUNT, access=READ_ONLY | EVENT, name="TickCount")
-device.add_u16(ADDR_PER_SECOND, access=READ_ONLY | EVENT, name="PerSecond")
-device.add_u16(ADDR_ALERT, access=READ_ONLY | EVENT, name="Alert")
+emit_count = device.bind_event_register(ADDR_TICK_COUNT, PT_U16, name="TickCount")
+emit_second = device.bind_event_register(ADDR_PER_SECOND, PT_U16, name="PerSecond")
+emit_alert = device.bind_event_register(ADDR_ALERT, PT_U16, name="Alert")
 
 
-# 1. Plain background loop --------------------------------------------------
+def active():
+    return device.read_reg(R_OPERATION_CONTROL)[0] & OP_OP_MODE_MASK == OP_OP_MODE_ACTIVE
+
+
 @device.task
 async def counter_loop():
-    counter = 0
-    payload = bytearray(2)
+    count = 0
     while True:
-        counter = (counter + 1) & 0xFFFF
-        payload[0] = counter & 0xFF
-        payload[1] = (counter >> 8) & 0xFF
-        await device.emit(ADDR_TICK_COUNT, payload, PT_U16)
+        count = (count + 1) & 0xFFFF
+        device.write_reg(ADDR_TICK_COUNT, count)
+        if active():
+            await emit_count(count)
         await asyncio.sleep_ms(500)
 
 
-# 2. Wake on per-second clock tick ------------------------------------------
 @device.task
 async def per_second_work():
     tick = device.clock.tick.subscribe()
-    seconds = 0
-    payload = bytearray(2)
     while True:
         await tick.wait()
         tick.clear()
-        seconds = (seconds + 1) & 0xFFFF
-        payload[0] = seconds & 0xFF
-        payload[1] = (seconds >> 8) & 0xFF
-        await device.emit(ADDR_PER_SECOND, payload, PT_U16)
+        seconds = device.timestamp_now()[0] & 0xFFFF
+        device.write_reg(ADDR_PER_SECOND, seconds)
+        if active():
+            await emit_second(seconds)
 
 
-# 3. Task with arguments ----------------------------------------------------
-async def threshold_watcher(addr, threshold):
-    """Emit an EVENT to `addr` whenever `counter` crosses `threshold`."""
-    counter = 0
-    payload = bytearray(2)
+async def threshold_watcher(threshold):
+    """Report each upward crossing of the counter threshold."""
+    above = False
     while True:
-        counter += 1
-        if counter >= threshold:
-            payload[0] = counter & 0xFF
-            payload[1] = (counter >> 8) & 0xFF
-            await device.emit(addr, payload, PT_U16)
-            counter = 0
+        count = int.from_bytes(device.read_reg(ADDR_TICK_COUNT), "little")
+        if count >= threshold and not above:
+            device.write_reg(ADDR_ALERT, count)
+            if active():
+                await emit_alert(count)
+        above = count >= threshold
         await asyncio.sleep_ms(50)
 
 
-device.task(threshold_watcher(ADDR_ALERT, threshold=42))  # pyright: ignore[reportUnusedCoroutine]  # run() awaits it
-
+device.task(threshold_watcher(10))
 asyncio.run(device.run())

@@ -12,8 +12,8 @@ File layout (binary, little-endian):
         len  : U8
         data : len bytes          raw register storage
 
-Writes go to `<path>.tmp` first and are then renamed over `<path>`, so a
-power cut mid-write leaves the previous image intact.
+Writes go to `<path>.tmp` first. The previous file is removed before the
+rename. Power loss between those steps can leave no saved image.
 """
 
 import os

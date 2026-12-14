@@ -9,6 +9,8 @@
         ["microharp/device.py",    "src/device.py"],
         ["microharp/dispatch.py",  "src/dispatch.py"],
         ["microharp/events.py",    "src/events.py"],
+        ["microharp/fast.py",      "src/fast.py"],
+        ["microharp/usb_cdc.py",   "src/usb_cdc.py"],
         ["microharp/framing.py",   "src/framing.py"],
         ["microharp/heartbeat.py", "src/heartbeat.py"],
         ["microharp/led.py",       "src/led.py"],

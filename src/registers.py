@@ -4,7 +4,7 @@ Each register has:
     address       : 0..255
     payload_type  : PT_U8, PT_U16, ... (from framing)
     n_elements    : 1 for scalar, >1 for arrays (e.g. 8-channel digital state)
-    access        : bitmask of READ_ONLY / WRITE_ONLY / READ_WRITE / EVENT
+    access        : bitmask of READ_ONLY / WRITE_ONLY / READ_WRITE / EVENT / NONVOLATILE
     storage       : bytearray sized to (n_elements * elem_size)
     on_write      : optional async callback(reg, payload_mv) -> Optional[errno]
     on_read       : optional async callback(reg) -> None    (refresh storage)
@@ -13,8 +13,8 @@ The default behaviour is "memory-backed": reads serve `storage`, writes
 overwrite `storage`.  Callbacks let an app react to writes (e.g. set GPIO,
 start a peripheral) or recompute on read (e.g. ADC sample on demand).
 
-Common registers (addresses 0..31 per the Harp Device spec) are populated
-by `install_common_registers()`.
+`install_common_registers()` populates addresses 0..19. Application
+registers start at 32. A custom write handler must update storage itself.
 """
 
 import asyncio
@@ -77,10 +77,11 @@ class RegisterEntry:
 class RegisterBank:
     """Flat dict-backed table.  Lookup is O(1) on small int keys."""
 
-    __slots__ = ("_table",)
+    __slots__ = ("_table", "_read_secs", "_read_ticks", "_write_op")
 
     def __init__(self):
         self._table = {}
+        self._read_secs = self._read_ticks = self._write_op = None
 
     def add(self, reg: RegisterEntry):
         if reg.address in self._table:
@@ -117,7 +118,7 @@ R_FW_VERSION_L = const(0x07)  # U8
 R_TIMESTAMP_SECOND = const(0x08)  # U32  -- updated on read
 R_TIMESTAMP_MICRO = const(0x09)  # U16  -- updated on read (ticks, 32 us)
 R_OPERATION_CONTROL = const(0x0A)  # U8
-R_RESET_DEV = const(0x0B)  # U8   -- write-only command
+R_RESET_DEV = const(0x0B)  # U8   -- read boot source, write action
 R_DEVICE_NAME = const(0x0C)  # U8 array (string)
 R_SERIAL_NUMBER = const(0x0D)  # U16
 R_CLOCK_CONFIG = const(0x0E)  # U8
@@ -199,7 +200,7 @@ def _default_bootloader():
 
 
 async def _after_reply(action, tx_q):
-    """Run `action()` once the pending Write reply has left the TX queue.
+    """Allow bounded time for the pending Write reply before `action()`.
 
     The spec requires the Write reply to be sent *before* a reboot.  The
     dispatcher enqueues that reply after on_write returns, so we yield,
@@ -241,15 +242,15 @@ def install_common_registers(
     reboot=None,
     bootloader=None
 ):
-    """Populate `bank` with the standard 0..31 registers.
+    """Populate `bank` with the standard registers at 0..19.
 
     `clock` is the microharp.Clock instance; the timestamp registers'
     callbacks use it.  `tx_q` lets reboot-type actions (R_RESET_DEV,
-    R_DEVICE_NAME) wait for their Write reply to drain before rebooting.
+    R_DEVICE_NAME) wait a bounded time for their Write reply to drain.
     `slab_pool` is accepted for backward compatibility and unused.
 
     `nvm` is an optional `microharp.nvm.Nvm`.  Without it the device has
-    no persistent storage: R_RESET_DEV.SAVE / RST_EE reply with an error,
+    no persistent storage. RST_SAVE and RST_EE reply with an error,
     R_DEVICE_NAME writes keep the default name, and reads of R_RESET_DEV
     report BOOT_DEF.  Call `microharp.nvm.apply_boot_state(bank, nvm)`
     once all registers exist to restore stored values.
@@ -352,11 +353,16 @@ def install_common_registers(
 
     op = _add(R_OPERATION_CONTROL, PT_U8, access=READ_WRITE, name="OperationControl", on_write=_op_on_write)
     op.storage[0] = OP_DEFAULT
+    # The RP2 request processor may inline only these exact built-in handlers.
+    # Replacing a handler (including via a decorator) restores async dispatch.
+    bank._read_secs = _read_secs
+    bank._read_ticks = _read_ticks
+    bank._write_op = _op_on_write
 
     # ---- 011 RESET_DEV ------------------------------------------------------
     # Storage holds only the read-only boot-source bits (BOOT_DEF / BOOT_EE);
     # action bits always read back as 0.  One action bit per write.  Every
-    # action that reboots does so only after the Write reply has drained.
+    # reboot action allows bounded time for the Write reply to drain.
     async def _reset_on_write(reg, payload, _bank=bank, _nvm=nvm):
         v = payload[0]
         if v & ~_RST_ACTIONS & 0xFF:

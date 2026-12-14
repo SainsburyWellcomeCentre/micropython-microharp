@@ -1,23 +1,10 @@
-"""Transports, slab pool, and RX/TX asyncio tasks.
+"""Stream transports, slab pool, and RX/TX tasks.
 
-Three transport options, all duck-typed (`read_some(buf)` and `write(mv)`):
+CdcTransport wraps a buffered CDC interface. UartTransport wraps a UART.
+Both use StreamTransport for asynchronous reads and writes. For a
+dedicated Harp CDC on RP2 see microharp.usb_cdc.
 
-    CdcTransport     — wraps a custom CDC interface object (e.g.
-                       `usb.device.cdc.CDCInterface()` on RP2 / MP 1.23+).
-                       Run REPL on the default CDC and Harp on the second.
-                       Recommended for all USB-CDC deployments.
-
-    UartTransport    — wraps `machine.UART`.  Use when USB is unavailable
-                       or when the host connects via FTDI/USB-UART bridge.
-
-`StreamTransport` is the underlying generic implementation; CdcTransport
-and UartTransport are thin aliases for naming clarity at call sites.
-
-Slab pool
----------
-Outgoing frames are built into fixed-size pre-allocated `bytearray`s
-("slabs") leased from `SlabPool`.  The slab *index* is what travels
-through the asyncio queues — the bytearray itself is never copied.
+The queued path passes indices into a pool of preallocated bytearrays.
 """
 
 from micropython import const
@@ -37,7 +24,7 @@ DEFAULT_SLAB_COUNT = const(16)
 
 
 class SlabPool:
-    """Lease/return fixed-size bytearrays without runtime allocation.
+    """Reuse fixed-size bytearrays for queued messages.
 
     Each slab carries a `length` field tracking how many bytes are valid.
     `lease()` blocks (asynchronously) when exhausted.
@@ -105,7 +92,7 @@ class StreamTransport:
     iteration of bytes becoming available — no fixed 1 ms polling.
 
     Falls back to a non-blocking-readinto + sleep_ms(0) loop on objects
-    that can't be wrapped (no `fileno`).
+    whose wrapper construction raises TypeError or AttributeError.
     """
 
     __slots__ = ("_s", "_reader", "_writer")
@@ -156,18 +143,18 @@ class UartTransport(StreamTransport):
 
 
 class CdcTransport(StreamTransport):
-    """Harp over a *custom* CDC interface, separate from the REPL CDC.
+    """Harp over an application-managed CDC interface.
 
-    Construct on RP2 / MicroPython ≥1.23 like this::
+    On RP2 with runtime USB and usb-device-cdc::
 
         import usb.device
         import usb.device.cdc
-        cdc = usb.device.cdc.CDCInterface()
-        cdc.init(timeout=0)
-        usb.device.get().init(cdc, builtin_driver=True)
+        REPL = False
+        cdc = usb.device.cdc.CDCInterface(timeout=0)
+        usb.device.get().init(cdc, builtin_driver=REPL)
         transport = CdcTransport(cdc)
 
-    Now Harp talks on /dev/ttyACM1 while the REPL keeps /dev/ttyACM0.
+    Set REPL = True before init to retain a separate USB REPL.
     """
 
     pass
@@ -220,51 +207,17 @@ async def usb_tx_task(
 ):
     """Drain `tx_queue` (and optional `hi_queue`) and write to the transport.
 
-    Slabs are returned to the pool after each successful write.  When
-    multiple slabs are queued, we coalesce them into a single write by
-    chaining memoryviews (one syscall, one USB packet where size permits).
+    Keep a single slab in flight. Releasing it immediately after write
+    unblocks waiting producers, and join() waits for actual completion.
     """
-    # Cache bound methods used per-iteration.
     write = transport.write
-    tx_get = tx_queue.get
-    tx_get_now = tx_queue.get_nowait
-    tx_empty = tx_queue.empty
     view = slab_pool.view
     release = slab_pool.release
-    hi_get_now = hi_queue.get_nowait if hi_queue is not None else None
-    hi_empty = hi_queue.empty if hi_queue is not None else None
-
-    pending_idxs = []
-    pending_mvs = []
-    p_idx_append = pending_idxs.append
-    p_mv_append = pending_mvs.append
-
     while True:
-        # Drain high-priority queue first if provided.
-        if hi_get_now is not None and hi_empty is not None:
-            while not hi_empty():
-                idx = hi_get_now()
-                p_idx_append(idx)
-                p_mv_append(view(idx))
-
-        if not pending_idxs:
-            idx = await tx_get()
-            p_idx_append(idx)
-            p_mv_append(view(idx))
-
-        # Opportunistically batch any further slabs already waiting.
-        while not tx_empty() and len(pending_idxs) < 8:
-            idx = tx_get_now()
-            p_idx_append(idx)
-            p_mv_append(view(idx))
-
-        # Write each slab back-to-back; the underlying CDC stack packs
-        # consecutive small writes into one USB packet on most ports.
-        for mv in pending_mvs:
-            await write(mv)
-
-        for idx in pending_idxs:
+        queue = hi_queue if hi_queue is not None and not hi_queue.empty() else tx_queue
+        idx = await queue.get()
+        try:
+            await write(view(idx))
+        finally:
             release(idx)
-
-        pending_idxs.clear()
-        pending_mvs.clear()
+            queue.task_done()

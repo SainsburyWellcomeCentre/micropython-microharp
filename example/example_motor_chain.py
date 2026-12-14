@@ -1,46 +1,29 @@
-"""Motor-control sequence with chained cancellation and sticky errors.
+"""A simulated motor with guarded transitions and sticky errors.
 
-The pin GP14 (active-low) is a pure trigger — it has *no* Harp event
-register; pressing it acts as if the host wrote 0x21 = 1.
+On RP2, connect GP27 to ground to start A. Drive GP28 high to switch
+from A to B. UART1 RX on GP9 accepts optional 100 kbaud sync.
+The motor is simulated. Only the input pins and sync UART are needed.
 
-Registers:
-    0x21 — R/W EVENT.  Write 1 requests taskA.  Auto-resets to 0
-                       whenever the device returns to idle / error.
-                       Writing 0 from the host is ignored.
-    0x22 — R/W EVENT.  Status:
-                         0 = idle
-                         1 = taskA running
-                         2 = taskB running
-                         3 = taskA error/timeout (sticky)
-                         4 = taskB error/timeout (sticky)
-                       Host writes 0 to clear sticky errors.
-    0x23 — R/O EVENT.  Cancel pin (GP15, pull-down).  Rising edge
-                       cancels taskA and starts taskB (only allowed
-                       when status == 1).
+Harp CDC registers (U8)
+    0x21  Run flag. Write 1 from idle to start A. Writing 0 has no effect.
+    0x22  Status. Idle 0, moving A 1, returning B 2, error A 3, error B 4.
+          Write 0 to clear a sticky error. Other writes are rejected.
+    0x23  Cancel pin level. Only a rising edge requests B.
 
-Triggers and guards:
-    pin GP14 falling          OR write 0x21 = 1   →  sequence("A")
-    pin GP15 rising                                →  sequence("B")
-    sequence("A") allowed only when status == 0   (idle)
-    sequence("B") allowed only when status == 1   (taskA running)
-
-Per-state timeouts (asyncio.wait_for):
-    taskA timeout = 20 s  → on_timeout fires, status → 3, 0x21 → 0
-    taskB timeout = 30 s  → on_timeout fires, status → 4, 0x21 → 0
-
-FakeMotor demo timing:
-    taskA targets pos 100 in 30 s  (will time out unless cancelled by 0x23)
-    taskB targets pos   0 in  5 s  (succeeds normally)
+A targets position 100 in 30 seconds, with a 20 second timeout.
+B returns to zero in 5 seconds, with a 30 second timeout. In Active mode
+the host receives status changes, run flag transitions and both GP28 edges.
 """
 
 import asyncio
 import time
-import micropython
 from machine import Pin, UART
 
-from microharp import HarpDevice, CdcTransport, PT_U8, READ_WRITE, EVENT
+from microharp import EVENT, READ_WRITE, HarpDevice, PT_U8
+from microharp.registers import OP_OP_MODE_ACTIVE, OP_OP_MODE_MASK, R_OPERATION_CONTROL
+from microharp.usb_cdc import UsbCdcTransport
 
-# ---- Fake motor ------------------------------------------------------------
+REPL = False  # Set True to keep the USB REPL alongside Harp.
 
 
 class FakeMotor:
@@ -76,6 +59,10 @@ class FakeMotor:
         self._target = target
         self._fail = fail
 
+    def stop(self):
+        self._target = self.position
+        self._duration_ms = 0
+
     def poll(self):
         elapsed = time.ticks_diff(time.ticks_ms(), self._start_ms)
         if self._fail and elapsed >= self._duration_ms:
@@ -92,152 +79,95 @@ ADDR_STATUS = 0x22
 ADDR_PIN_CANCEL = 0x23
 
 
-Pin(20, Pin.OUT, value=0)
-Pin(21, Pin.OUT, value=1)
-
-from usb.device.cdc import CDCInterface
-import usb.device
-from microharp import CdcTransport
-
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
-transport = CdcTransport(cdc)
-
 device = HarpDevice(
-    transport=transport,
-    sync_uart=UART(1, baudrate=100_000, bits=8, parity=None, stop=1, rx=Pin(9), timeout=0),
-    led_pin=Pin(19, Pin.OUT),
+    transport=UsbCdcTransport(repl=REPL),
+    sync_uart=UART(1, baudrate=100_000, rx=Pin(9), timeout=0),
     who_am_i=1234,
-    fw_version=(1, 0),
-    hw_version=(1, 0),
     device_name=b"microharp-motor",
     serial_number=5,
 )
 
-run_reg = device.add_register(ADDR_RUN, PT_U8, access=READ_WRITE | EVENT, name="State")
-status_reg = device.add_register(ADDR_STATUS, PT_U8, access=READ_WRITE | EVENT, name="Status")
-
-
-# ---- Status / state-flag helper -------------------------------------------
-
-
-async def set_status(code, _sr=status_reg, _ar=run_reg):
-    """Update 0x22 (always EVENT) and 0x21 (auto-reset on idle/error)."""
-    _sr.storage[0] = code
-    await device.emit(ADDR_STATUS, code)
-    if code in (0, 3, 4) and _ar.storage[0] != 0:
-        _ar.storage[0] = 0
-        await device.emit(ADDR_RUN, 0)
-
-
-# ---- Tasks -----------------------------------------------------------------
-
+run_reg = device.add_u8(ADDR_RUN, access=READ_WRITE | EVENT, name="Run")
+status_reg = device.add_u8(ADDR_STATUS, access=READ_WRITE | EVENT, name="Status")
 motor = FakeMotor()
 
 
-async def _drive(target, duration_ms, error_code):
+async def set_status(code):
+    running = 1 if code in (1, 2) else 0
+    was_running = status_reg.storage[0] in (1, 2)
+    status_reg.storage[0] = code
+    run_reg.storage[0] = running
+    if device.read_reg(R_OPERATION_CONTROL)[0] & OP_OP_MODE_MASK == OP_OP_MODE_ACTIVE:
+        if running != was_running:
+            await device.emit(ADDR_RUN, running)
+        await device.emit(ADDR_STATUS, code)
+
+
+async def drive(state, target, duration_ms):
+    await set_status(state)
     motor.move_to(target, duration_ms)
-    while True:
-        s = motor.poll()
-        if s == "done":
-            return
-        if s == "error":
-            await set_status(error_code)
-            return
-        await asyncio.sleep_ms(50)
-
-
-async def taskA():
-    await set_status(1)
     try:
-        await _drive(target=100, duration_ms=30_000, error_code=3)
-        if status_reg.storage[0] == 1:
-            await set_status(0)
-    except asyncio.CancelledError:
-        # Cancelled by chain to taskB — taskB will set status=2.
-        raise
-
-
-async def taskB():
-    await set_status(2)
-    try:
-        await _drive(target=0, duration_ms=5_000, error_code=4)
-        if status_reg.storage[0] == 2:
-            await set_status(0)
-    except asyncio.CancelledError:
-        raise
+        while True:
+            result = motor.poll()
+            if result != "moving":
+                await set_status(0 if result == "done" else state + 2)
+                return
+            await asyncio.sleep_ms(50)
+    finally:
+        # A replacement task may already own the motor when cancellation lands.
+        if status_reg.storage[0] == state:
+            motor.stop()
 
 
 async def on_timeout(name):
     await set_status(3 if name == "A" else 4)
 
 
-# ---- Sequence with strict guards ------------------------------------------
-
 sequence = device.add_task_sequence(
-    states={"A": (taskA, 20), "B": (taskB, 30)},
+    states={"A": (lambda: drive(1, 100, 30_000), 20), "B": (lambda: drive(2, 0, 5_000), 30)},
     on_timeout=on_timeout,
     guards={
-        "A": lambda _r=status_reg: _r.storage[0] == 0,  # only from idle
-        "B": lambda _r=status_reg: _r.storage[0] == 1,  # only from running A
+        "A": lambda: status_reg.storage[0] == 0,
+        "B": lambda: status_reg.storage[0] == 1,
     },
 )
 
 
-# ---- Triggers --------------------------------------------------------------
-
-# Pin GP14 falling acts as if host wrote 0x21 = 1.  No Harp event register
-# for the pin itself (address=None).  The IRQ updates 0x21 storage in hard
-# IRQ context, then bounces an EVENT-emit + sequence-trigger through
-# micropython.schedule so create_task runs in safe context.
-
-
-async def _pin_request_async():
-    await device.emit(ADDR_RUN, 1)
-    sequence("A")  # gated by status==0
+@device.on_write(ADDR_RUN, PT_U8)
+async def request_run(reg, payload):
+    if payload[0] == 0:
+        return
+    if payload[0] != 1 or status_reg.storage[0] != 0:
+        return 1
+    reg.storage[0] = 1
+    sequence("A")
 
 
-def _pin_request_sched(_arg):
-    asyncio.create_task(_pin_request_async())
+@device.on_write(ADDR_STATUS, PT_U8)
+async def clear_error(reg, payload):
+    if payload[0] != 0 or reg.storage[0] in (1, 2):
+        return 1
+    if reg.storage[0] in (3, 4):
+        await set_status(0)
 
 
-def _on_pin_irq(level, _r=run_reg, _s=micropython.schedule, _f=_pin_request_sched):
-    # Falling-edge only IRQ, but check level for safety on noisy boards.
-    if level == 0 and _r.storage[0] != 1:
-        _r.storage[0] = 1
-        _s(_f, 0)
-
-
+# The start pin is a pure trigger. The sequence guard applies to both sources.
 device.bind_pin_event(
-    Pin(29, Pin.IN, Pin.PULL_UP),
-    address=None,  # no event register
+    Pin(27, Pin.IN, Pin.PULL_UP),
+    address=None,
     trigger=Pin.IRQ_FALLING,
-    on_irq=_on_pin_irq,
+    sequence=sequence,
+    level_state={0: "A"},
 )
 
-
-# Host write to 0x21: write 1 requests taskA; write 0 ignored (per spec).
-
-
-async def _on_state_write(reg, payload):
-    if payload[0] == 1:
-        reg.storage[0] = 1  # mirror; host knows
-        sequence("A")  # gated
-
-
-run_reg.on_write = _on_state_write
-
-
-# Cancel pin GP15 (rising edge): start taskB.  Falling edge: no-op.
 device.bind_pin_event(
-    Pin(15, Pin.IN, Pin.PULL_DOWN),
+    Pin(28, Pin.IN, Pin.PULL_DOWN),
     address=ADDR_PIN_CANCEL,
     payload_type=PT_U8,
     trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING,
     sequence=sequence,
-    level_state={1: "B"},  # falling: no-op
+    level_state={1: "B"},
     name="PinCancel",
 )
-
 
 asyncio.run(device.run())

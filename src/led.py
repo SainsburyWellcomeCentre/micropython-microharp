@@ -1,18 +1,9 @@
-"""Status LED task — synchronized to the Harp clock when locked.
+"""Status LED controlled by VISUAL_EN and OPLED_EN.
 
-States:
-  - Synced + active   : toggle on each second-rollover (2 Hz, 50 % duty).
-  - Synced + standby  : 50 ms pulse at each second-rollover (visible "still
-                        synced but not streaming").
-  - Unsynced          : 4 second free-running blink (asyncio.sleep_ms-based).
-
-Wake source while synced is `clock.tick.subscribe()` — a per-subscriber
-asyncio.Event the clock fires on each second.  No ThreadSafeFlag needed:
-the producer (sync_task / clock.apply_sync) is itself an asyncio task.
-
-The OperationControl register's VISUAL_EN and OPLED_EN bits gate whether
-the LED runs at all; if either is cleared, the task simply turns the pin
-off and waits for it to be re-enabled.
+With both bits set, the LED toggles every two seconds in Active mode
+and every four seconds in Standby. Sync selects the phase from the
+seconds counter. Otherwise the task sleeps between toggles.
+Use a value() adapter for an active-low output.
 """
 
 import asyncio
@@ -37,7 +28,7 @@ _LED_EN = OP_VISUAL_EN | OP_OPLED_EN
 async def led_task(pin: Pin, clock: Clock, bank: RegisterBank):
     """Drive `pin` (a `machine.Pin`) according to clock + OperationControl.
 
-    `pin` must support .value(0/1) and .on()/.off().
+    `pin.value(0)` turns the LED off and `pin.value(1)` turns it on.
     """
     tick_ev = clock.tick.subscribe()
     op_reg = bank.get(R_OPERATION_CONTROL)
@@ -67,7 +58,7 @@ async def led_task(pin: Pin, clock: Clock, bank: RegisterBank):
                 continue
 
             if is_active():
-                # 2 Hz square wave.
+                # Bit 1 changes every two seconds.
                 pin.value(not (clock._seconds & 0x2))
             else:
                 pin.value(not (clock._seconds & 0x4))

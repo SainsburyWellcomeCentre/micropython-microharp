@@ -10,18 +10,10 @@ Frame layout (per harp-tech/protocol/BinaryProtocol-8bit.md):
 
 `Checksum` = sum of every preceding byte modulo 256.
 
-Allocation policy:
-- `encode_into` writes into a caller-supplied `bytearray` and never allocates.
-- `FrameDecoder` reuses a single internal buffer and yields `memoryview`s.
-
-Performance notes:
-- The per-byte checksum is implemented in viper (`_checksum_viper`) so it
-  runs as native machine code on all viper-capable ports (RP2/ESP32/STM32).
-  Falls back to a plain Python loop on ports where viper is unavailable.
-- `encode_into` and `FrameDecoder.feed` are decorated `@_native`
-  so the Python-level overhead between bulk operations is also compiled.
-- Module-level integers are wrapped in `const()` so they're inlined by the
-  compiler rather than looked up as module attributes at every reference.
+The encoder writes into caller-owned storage. FrameDecoder reuses its
+buffer, so consume or copy each view before advancing the generator.
+The checksum uses Viper when available and a Python loop otherwise.
+encode_into and parse_header use the native emitter where supported.
 """
 
 import micropython
@@ -180,8 +172,7 @@ def encode_into(
         idx += 6
 
     if payload_len and payload is not None:
-        # memoryview slice avoids a copy when payload is already a memoryview
-        buf[idx : idx + payload_len] = payload[:payload_len]
+        buf[idx : idx + payload_len] = payload if len(payload) == payload_len else payload[:payload_len]
         idx += payload_len
 
     buf[idx] = _checksum(buf, idx)
@@ -216,11 +207,15 @@ class FrameDecoder:
         self._idx = 0
         self._target = 0
 
+    def idle(self):
+        """True when the next input byte starts a new frame."""
+        return self._state == _S_TYPE
+
     def feed(self, data: bytes | bytearray | memoryview):
         """Generator: yields memoryview slices for each completed valid frame.
 
         `data` is a bytes/bytearray/memoryview chunk.  The yielded memoryview
-        is only valid until the next call to `feed`.
+        may be overwritten as soon as the generator resumes.
         """
         i = 0
         n = len(data)

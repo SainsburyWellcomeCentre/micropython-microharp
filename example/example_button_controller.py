@@ -1,40 +1,24 @@
-"""Button creates and cancels a worker task — declarative `task=` API.
+"""Press the GP27 button to start a worker and release it to cancel.
 
-The button emits Harp EVENTs at addr 32 (so the host sees every edge with
-IRQ-accurate timestamps), and `task=worker` tells the framework to spawn
-`worker()` on press and cancel it on release.
-
-Under the hood: the IRQ uses `micropython.schedule` to bounce the
-`asyncio.create_task` / `Task.cancel` out of hard IRQ context (those
-allocate and so cannot run in IRQ).  No always-on controller task is
-added — the worker only exists while the button is held.
-
-Wiring (Pico/RP2040):
-    Sync UART : UART(1) RX = GP5
-    Status LED: GP25
-    Input pin : GP14 with internal pull-up (active-low button)
-    Harp CDC  : /dev/ttyACM1  (REPL stays on /dev/ttyACM0)
+Connect the button to ground. Set REPL = True to see worker output.
+In Active mode Harp also carries U8 edge events at 32.
+UART1 RX on GP9 accepts optional 100 kbaud clock sync.
 """
 
 import asyncio
 from machine import Pin, UART
 
-from usb.device.cdc import CDCInterface
-import usb.device
+from microharp import HarpDevice, PT_U8
+from microharp.usb_cdc import UsbCdcTransport
 
-from microharp import HarpDevice, CdcTransport, PT_U8
+REPL = False  # Set True to keep the USB REPL alongside Harp.
 
-LED_PIN = 25
-INPUT_PIN = 14
+INPUT_PIN = 27
 ADDR_DIGITAL_IN = 32
 
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
-
 device = HarpDevice(
-    transport=CdcTransport(cdc),
-    sync_uart=UART(1, baudrate=100_000, bits=8, parity=None, stop=1, rx=Pin(5), timeout=0),
-    led_pin=Pin(LED_PIN, Pin.OUT),
+    transport=UsbCdcTransport(repl=REPL),
+    sync_uart=UART(1, baudrate=100_000, rx=Pin(9), timeout=0),
     who_am_i=1234,
     fw_version=(1, 0),
     hw_version=(1, 0),

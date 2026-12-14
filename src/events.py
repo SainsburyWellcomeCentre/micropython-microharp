@@ -1,7 +1,7 @@
 """Event source helper: timestamp at the IRQ, encode in a task.
 
 Pattern:
-    1. A hard IRQ (GPIO edge, timer, peripheral) fires.  In <10 us it:
+    1. A hard IRQ (GPIO edge, timer, peripheral) fires. The handler
          - reads time.ticks_us()
          - reads/computes the payload (e.g. pin level, ADC sample)
          - writes (ticks_us, payload) into a single SPSC ring slot
@@ -56,8 +56,7 @@ class _IrqRing:
         self._mask = n - 1
         self._ts = array.array("I", [0] * n)  # ticks_us
         self._pl = array.array("I", [0] * n)  # payload word
-        # Use bytearray of length 4 reinterpreted as a single int32 cell so
-        # IRQ writes are bytecode-atomic on all ports.
+        # Each position is stored in a single unsigned array cell.
         self._head = array.array("I", [0])
         self._tail = array.array("I", [0])
 
@@ -125,9 +124,8 @@ def emit_event_from_irq(ring: _IrqRing, flag, payload_word: int):
 class EventSource:
     """Owns one IRQ ring and emits Harp EVENT messages onto `tx_queue`.
 
-    Subclass or supply `pack_payload(payload_word, out_buf, off) -> n_bytes`
-    to control how the IRQ's 32-bit `payload_word` becomes the on-wire
-    payload.  Default: 1-byte U8 (low 8 bits).
+    Supply `pack(word, scratch) -> n_bytes` to customize encoding.
+    The ring preserves the low 24 bits. The default sends the low byte.
     """
 
     __slots__ = (

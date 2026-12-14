@@ -1,92 +1,120 @@
 # Transports
 
-A _transport_ is the byte pipe between `HarpDevice` and the host. Pick one to
-match your wiring; the rest of the API is identical.
+Choose one transport for each device. The examples below are independent.
+By default, `UsbCdcTransport()` exposes a single USB CDC port for Harp.
+Use `UsbCdcTransport(repl=True)` to keep MicroPython's USB REPL alongside it.
+On the tested Windows host, Harp used COM8 alone or COM9 with the REPL
+on COM8. Check the assigned ports after each change. UART transports
+leave the firmware USB configuration alone.
 
-| Class             | Backed by                                  | When to use                                                 |
-| ----------------- | ------------------------------------------ | ----------------------------------------------------------- |
-| `CdcTransport`    | `usb.device.cdc.CDCInterface()` (MP ≥1.23) | Production. REPL on `/dev/ttyACM0`, Harp on `/dev/ttyACM1`. |
-| `UartTransport`   | `machine.UART(...)`                        | No USB, or device-to-device link via FTDI.                  |
-| `StreamTransport` | any object with `readinto` + `write`       | Custom transports (BLE, network bridge, ...).               |
+| Transport | Use it for | Request handling |
+| --- | --- | --- |
+| `UsbCdcTransport` | Dedicated CDC on single-core RP2 with Viper | USB callback with asyncio fallback |
+| `CdcTransport` | An existing buffered CDC or a composite device | Stream |
+| `UartTransport` | A hardware UART, including dual-core RP2 | Stream |
+| `StreamTransport` | Another compatible MicroPython stream | Stream |
 
-All three duck-type the same interface — `read_some(buf) -> int` and
-`write(memoryview) -> None`. They use `asyncio.StreamReader` /
-`StreamWriter` internally, so reads and writes wake on the port's native
-poll/select mechanism rather than 1 ms polling. A `sleep_ms(0)` yield-loop
-fallback is used only on objects that can't be wrapped.
+Ordinary single-core RP2 streams can use the accelerated
+[request loop](ARCHITECTURE.md#single-core-rp2-streams) automatically.
+Other configurations use the queued dispatcher.
 
-## CdcTransport — secondary CDC interface
+## Dedicated RP2 CDC
 
-REPL stays on `/dev/ttyACM0`; Harp gets its own `/dev/ttyACM1`. Requires
-MicroPython ≥ 1.23 with the `usb.device.cdc` module
-(installed automatically as a `mip` dependency).
+Install `usb-device-cdc` and use a firmware build with `machine.USBDevice`
+and Viper. Import this transport from its submodule. It owns the runtime
+USB configuration as soon as you create it. Do not call
+`usb.device.get().init()` in the same setup.
 
 ```python
-from usb.device.cdc import CDCInterface
-import usb.device
-from microharp import HarpDevice, CdcTransport
+import asyncio
+from microharp import HarpDevice
+from microharp.usb_cdc import UsbCdcTransport
 
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
-
-device = HarpDevice(transport=CdcTransport(cdc), ...)
+REPL = False
+device = HarpDevice(UsbCdcTransport(repl=REPL), who_am_i=1234)
+device.add_u16(32)
+asyncio.run(device.run())
 ```
 
-`HarpDevice` auto-installs a CDC line-state callback that drops
-`OP_MODE` to STANDBY on DTR-high (the host has just opened the port), so
-the host never sees stale events from a previous session.
+Set `REPL = True` before creating the transport if you use USB
+`mpremote` or want to see console output. Changing the variable later
+does not reconfigure USB. A Harp-only `main.py` disables the USB console
+again at each boot. Plan for recovery before installing it.
 
-See [`../example/example_secondary_cdc.py`](../example/example_secondary_cdc.py).
+Plain register requests can run between bytecodes of an application task.
+Use `device.write_reg` or a single slice assignment for a complete value.
+Use an async handler for a read or write that requires several steps.
+Custom handlers, DUMP and timestamped requests run on the asyncio path.
+See [example_secondary_cdc.py](../example/example_secondary_cdc.py).
 
-## UartTransport
+## Buffered CDC
 
-No USB, or a device-to-device link via FTDI / USB-UART bridge. Pick a
-baud rate that comfortably exceeds your event rate — 921 600+ recommended.
+Use `CdcTransport` when the application manages the CDC interface or
+adds other runtime USB interfaces. The board needs the
+`usb.device.cdc` module and runtime USB support.
 
 ```python
+import asyncio
+import usb.device
+from usb.device.cdc import CDCInterface
+from microharp import HarpDevice, CdcTransport
+
+REPL = False
+cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
+usb.device.get().init(cdc, builtin_driver=REPL)
+device = HarpDevice(CdcTransport(cdc), who_am_i=1234)
+asyncio.run(device.run())
+```
+
+For both CDC transports a line-state change with DTR high clears the
+OperationControl mode bits. Other flags remain unchanged. After connecting,
+the host should set the desired mode explicitly. Opening a port does not
+guarantee that previously buffered bytes have been discarded.
+
+## UART
+
+For the [UART example](../example/example_uart.py), connect adapter RX to
+GP0, adapter TX to GP1 and share ground. Match the host baud rate to UART0.
+Optional clock sync uses a separate UART at 100000 baud.
+
+```python
+import asyncio
 from machine import Pin, UART
 from microharp import HarpDevice, UartTransport
 
-data_uart = UART(0, baudrate=921_600, tx=Pin(0), rx=Pin(1), timeout=0)
-device = HarpDevice(transport=UartTransport(data_uart), ...)
+data = UART(0, baudrate=921_600, tx=Pin(0), rx=Pin(1), timeout=0)
+device = HarpDevice(UartTransport(data), who_am_i=1234)
+asyncio.run(device.run())
 ```
 
-Use `timeout=0` so reads are non-blocking — the StreamReader wraps it.
+For a host adapter on COM12, use
+`python test/benchmark.py --port COM12 --baud 921600`. The adapter port
+is independent of any USB interfaces on the board.
 
-See [`../example/example_uart.py`](../example/example_uart.py).
+## Custom streams
 
-## StreamTransport — custom backends
+`StreamTransport(stream)` expects a stream with `readinto(buf)` and
+`write(data)`. It tries MicroPython's asyncio stream wrappers first. If
+construction raises `TypeError` or `AttributeError`, it uses nonblocking
+I/O with cooperative yields. In this fallback, `write` returns a byte count
+or `None` when it needs to retry.
 
-Anything with `readinto(buf) -> int` and `write(mv) -> None|int` plugs
-in. Useful for BLE serial bridges, network tunnels, or test harnesses.
+You can also supply a transport directly. Its `async read_some(buf)`
+should fill the provided buffer and return the number of bytes read.
+Its `async write(data)` must consume all bytes before returning, or copy
+them into transport-owned storage. A read can split a frame and a write
+can contain several frames. See [the in-memory test](../test/board/stream.py).
 
-```python
-from microharp import HarpDevice, StreamTransport
-device = HarpDevice(transport=StreamTransport(my_stream), ...)
-```
+## Buffer sizing
 
-If your stream object exposes `fileno()`, the asyncio StreamReader
-will register it for poll-based wake-up. Otherwise the transport falls
-back to a non-blocking `readinto` + `sleep_ms(0)` yield loop.
+Each queued message occupies one preallocated bytearray (a slab).
+The defaults are 16 slabs of 64 bytes, an RX queue of 8 and a TX queue
+of 16. A timestamped frame needs 12 bytes plus its payload. The default
+slab therefore fits 52 payload bytes. Increase `slab_size` before adding
+larger registers. The fast processor handles up to 64 bytes per frame and
+hands larger requests or replies to the regular path. The one-byte length
+field limits a timestamped frame to 245 payload bytes.
 
-## Slab pool
-
-Outgoing frames are built into pre-allocated bytearrays leased from
-`SlabPool`. The slab _index_ travels through the asyncio queues — the
-bytearray itself is never copied. Steady-state TX is allocation-free.
-
-Tune the pool only if you see pressure:
-
-```python
-device = HarpDevice(
-    transport=...,
-    slab_count=32,    # default 16
-    slab_size=128,    # default 64; raise if you emit > ~50 B payloads
-    rx_q_size=16,
-    tx_q_size=32,
-)
-```
-
-`tx_q.put` / `slab.lease` block (asynchronously) when full / exhausted.
-For IRQ-time emission, use `lease_nowait()` which returns -1 instead of
-awaiting — the [event source](TASKS.md) handles this for you.
+Queues carry slab indices. When the pool is empty, `await slabs.lease()`
+waits for a release. Event IRQs use a separate finite ring. A full ring
+drops the new entry. Increasing slab count alone does not resize the ring.

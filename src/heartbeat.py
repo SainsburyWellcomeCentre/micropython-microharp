@@ -13,9 +13,7 @@ event every second while in Active mode, gated by OperationControl bits:
 Events MUST NOT be sent in Standby mode (Device.md §Operation Mode), so
 this task additionally gates on OP_MODE == Active.
 
-Wake source is `clock.tick`, the same per-second broadcaster the LED
-uses, so heartbeat phase and LED toggle are co-aligned.  Allocation-free
-in steady state: the payload buffers are cached.
+The task subscribes to `clock.tick` and reuses payload buffers.
 """
 
 import struct
@@ -64,13 +62,8 @@ async def heartbeat_task(clock: Clock, bank: RegisterBank, tx_queue: Queue, slab
         if (op_val & OP_OP_MODE_MASK) != OP_OP_MODE_ACTIVE:
             continue
 
-        # Read the boundary snapshot taken inside apply_sync (synced) or
-        # second_ticker (unsynced).  Using clock.now() here would pick up
-        # any asyncio wake jitter — USB drain back-pressure, GC, slow
-        # dispatch handlers — and put it on the wire timestamp.  The
-        # snapshot is captured at the actual second boundary, so the
-        # outgoing TS has µs-level precision when synced and ~poll_ms
-        # precision otherwise, regardless of how late this task wakes.
+        # Use the latest published second, even when task wakeup is late.
+        # Several ticks can coalesce while the task is waiting for TX.
         secs = clock._tick_secs[0]
         ticks = 0
 

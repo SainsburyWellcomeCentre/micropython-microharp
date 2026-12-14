@@ -1,9 +1,7 @@
 # queue.py: fallback Queue for MicroPython builds that omit asyncio.Queue
 #
-# This module is only imported when `from asyncio import Queue` raises
-# ImportError (e.g. bare RP2 firmware without the full micropython-lib asyncio).
-# On CPython or MicroPython ≥ 1.20 with a complete asyncio bundle the callers
-# import directly from asyncio and this file is never loaded.
+# Used when asyncio.Queue is unavailable. The unfinished count includes
+# queued and in-flight items until consumers call task_done().
 #
 # Original implementation:
 # Copyright (c) 2018-2020 Peter Hinch – MIT License
@@ -29,7 +27,7 @@ class Queue:
         self._evput = asyncio.Event()  # Triggered by put, tested by get
         self._evget = asyncio.Event()  # Triggered by get, tested by put
 
-        self._jncnt = 0
+        self.unfinished = 0  # queued and in-flight items until task_done()
         self._jnevt = asyncio.Event()
         self._upd_jnevt(0)  # update join event
 
@@ -81,8 +79,8 @@ class Queue:
         return self.maxsize > 0 and self.qsize() >= self.maxsize
 
     def _upd_jnevt(self, inc: int):  # #Update join count and join event
-        self._jncnt += inc
-        if self._jncnt <= 0:
+        self.unfinished += inc
+        if self.unfinished <= 0:
             self._jnevt.set()
         else:
             self._jnevt.clear()

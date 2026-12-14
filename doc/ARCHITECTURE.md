@@ -1,253 +1,150 @@
-# Architecture & performance
+# Architecture and performance
 
-## Module layout
+## Request paths
 
-```text
-src/              installed on the board as microharp/
-  __init__.py     public API
-  framing.py      encode/decode + viper checksum
-  clock.py        Clock + sync_task (UART RX of sync packets)
-  transport.py    Cdc / Uart / generic Stream transports + slab pool
-  registers.py    RegisterEntry, RegisterBank, common registers 0..19
-  nvm.py          File-backed non-volatile register storage
-  dispatch.py     routes parsed frames to register handlers
-  events.py       IRQ ring + EventSource (timestamp-at-IRQ)
-  led.py          status LED task, clock-synchronized when locked
-  heartbeat.py    1 Hz heartbeat EVENT when enabled
-  device.py       HarpDevice — top-level orchestrator + HOFs
-  queue.py        asyncio.Queue fallback for bare RP2 firmware (see below)
-```
+[`HarpDevice.run()`](../src/device.py) applies nonvolatile state, connects
+the transport and starts the request path, TX worker, heartbeat and
+second ticker. It adds sync, LED, event, mailbox and user tasks as needed.
 
-### `queue.py` — platform fallback
+| Path | Used by | Where handlers run |
+| --- | --- | --- |
+| Stream pump | Single-core RP2 streams with native and Viper support and a queue exposing `unfinished` | The receive task awaits ordinary handlers and delegates special cases to the dispatcher. |
+| Dedicated CDC | `microharp.usb_cdc.UsbCdcTransport` | The completion callback handles simple requests. The dispatcher runs custom handlers. |
+| Queued | Dual-core mode, other ports and fallback configurations | Separate RX, dispatch and TX tasks. |
 
-MicroPython's RP2 port ships with a stripped asyncio that omits
-`asyncio.Queue`. `queue.py` is a self-contained implementation (Peter
-Hinch, MIT) kept as a local fallback.
+On the queued path [FrameDecoder](../src/framing.py) validates complete
+frames. RX copies each frame into a leased slab. The [dispatcher](../src/dispatch.py)
+checks access and write size, calls handlers and queues replies. The TX
+task releases a slab after its write completes. Queues carry indices.
 
-Callers import it with a try/except guard:
+The bundled [queue](../src/queue.py) supplies `unfinished`, which counts
+queued items and writes still in progress. `HarpDevice` prefers
+`asyncio.Queue` where available. A missing `unfinished` counter selects
+the queued path for ordinary streams.
 
-```python
-try:
-    from asyncio import Queue   # CPython + MicroPython ≥ 1.20 full build
-except ImportError:
-    from .queue import Queue    # bare RP2 / stripped firmware
-```
+### Single-core RP2 streams
 
-This means:
+On a Viper-enabled RP2 build with the bundled queue, `HarpDevice.run()`
+uses `StreamPump` for ordinary transports. The same task reads bytes,
+validates requests, awaits register handlers, and sends the replies.
+It processes up to eight chunks before yielding explicitly. The 256-entry
+lookup table holds references to live registers and checks the bank on
+cache misses. Late registration and handler replacement remain supported.
 
-- On CPython (used by the test suite) and on MicroPython builds that
-  bundle a complete asyncio, the stdlib class is used and `queue.py`
-  is never loaded.
-- On a bare RP2 firmware image without asyncio.Queue the local fallback
-  is loaded transparently — no source changes needed.
-- If a future firmware release adds `asyncio.Queue`, the fallback
-  silently becomes dead code and can be removed.
+The pump owns its buffers across awaits. A pending handler runs once and
+its result determines the reply. Invalid or special frames such as DUMP
+go to the streaming decoder and dispatcher. Events keep using the TX
+queue. If a queued write is pending, the pump queues replies behind it.
+An event arriving during a direct write waits for the write to finish.
 
-## Data flow
+Dual-core devices, other ports and builds without the accelerator keep
+the separate RX, dispatcher and TX tasks. A transport with its own Harp
+binding also keeps its existing tasks.
 
-```text
-host bytes ─▶ transport ─▶ FrameDecoder ─▶ rx_q (slab idx) ─▶ Dispatcher
-                                                                   │
-                                          ┌────────────────────────┴────────────────────────┐
-                                          ▼                                                 ▼
-                                       READ handler                                     WRITE handler
-                                          │                                                 │
-                                          └──▶ encode_into ──▶ tx_q (slab idx) ◀─── EventSource (IRQ)
-                                                                    │
-                                                                    ▼
-                                                           transport ─▶ host bytes
-```
+### Dedicated RP2 CDC
 
-Slab indices, not bytes, travel through the queues. Steady-state TX
-allocates nothing.
+`UsbCdcTransport` configures only the Harp CDC by default. With `repl=True`
+it retains the built-in USB interfaces and appends Harp after them.
+Both modes use a 128-byte receive buffer and a 256-byte reply
+buffer. `FastRequests.process` checks lengths, checksums, access bits and
+handler identities before committing writes. It processes a prefix of
+requests per USB completion. A partial request stays at the start of the
+receive buffer for the next packet. The next OUT transfer waits for the
+combined IN reply to complete, so USB keeps exclusive use of the reply
+buffer while sending.
+
+When a request needs asyncio, the unprocessed suffix goes to the stream
+decoder. The transport waits for the RX and TX queues to drain before
+resuming inline dispatch. This keeps mixed requests and DUMP replies in
+order. A clock update in progress also forces this handoff. The callback
+only runs on the clock owner's core.
 
 ## Clock and sync
 
-- The sync UART RX IRQ captures `_ticks_us()` (a viper-direct read of
-  the RP2 hardware timer where available, otherwise `time.ticks_us`).
-- `apply_sync` back-dates the epoch by the spec's 672 µs sync offset and
-  by the 600 µs packet duration so seconds align with the master's
-  timeline.
-- A `TickBroadcaster` fans the per-second pulse out to LED, heartbeat,
-  and any other subscribers — each gets its own `asyncio.Event`.
-- Without a sync master, `second_ticker` keeps the clock advancing so
-  HEARTBEAT_EN still works per spec.
+[Clock](../src/clock.py) represents a timestamp as unsigned seconds and
+32 µs ticks within the second. There are 31,250 ticks per second.
+`second_ticker` maintains the anchor and publishes second changes when
+there is no sync master. Each subscriber uses its own asyncio event.
 
-## IRQ → asyncio bridge
+The optional sync input expects a dedicated UART at 100000 baud, 8N1.
+A packet contains `AA AF` followed by a little-endian U32 seconds value.
+The current decoder reads bytes 2–5 without validating the header.
+Keep unrelated serial traffic off that UART.
 
-- Hard IRQs capture `_ticks_us()` and write into pre-allocated arrays,
-  then set an `asyncio.ThreadSafeFlag`.
-- The `Clock` has its own `sync_flag`; each `EventSource` has its own.
-- Drain tasks wake within one scheduler iteration of the IRQ — no 1 ms
-  polling.
+When available, an RX-idle interrupt timestamps the end of a burst and
+subtracts the six-byte transmission time (600 µs at 100000 baud).
+The fallback uses a stream reader or polling. The sync task passes
+`latency_us=1160` to `apply_sync`, which subtracts that adjustment and
+the 672 µs offset from the estimated first-byte time. These are the
+implementation's compensation values. Verify alignment against your
+own timing source if absolute phase matters.
 
-## Transport wake-up
+## Events and status
 
-- Transports use `asyncio.StreamReader` / `StreamWriter` internally, so
-  reads and writes go through the port's native poll/select wake
-  mechanism. Bytes wake the task as soon as they arrive; `drain()` waits
-  only when the underlying buffer is full.
-- Falls back to a `sleep_ms(0)` yield-loop only on objects that can't be
-  wrapped (no `fileno`).
+An [EventSource](../src/events.py) captures a timestamp and a 24-bit word
+in a single-producer ring and sets a `ThreadSafeFlag`. A task drains it,
+translates the captured time, packs the payload and leases a TX slab.
+The ring can drop entries if the producer overtakes the consumer.
+See [Tasks and events](TASKS.md) for the separate direct emission API.
 
-## Slab pool
+In Active mode the [heartbeat](../src/heartbeat.py) publishes register 18
+at clock ticks when `OP_HEARTBEAT_EN` is enabled. Bit 0 reports synchronization
+and bit 1 reports Active. The deprecated `OP_ALIVE_EN` sends register 8
+instead when heartbeat is disabled. The message carries the clock's
+second snapshot with ticks set to zero.
 
-- Pre-allocated bytearrays leased by index; the index travels through
-  asyncio queues, never the bytes.
-- `lease()` blocks (asynchronously) when exhausted; `lease_nowait()`
-  returns -1 — used by IRQ-time emission so a hard IRQ can never block.
-- Zero allocation in the steady-state TX path.
+The [status LED](../src/led.py) requires both `OP_VISUAL_EN` and
+`OP_OPLED_EN`. It toggles every two seconds in Active and every four
+seconds in Standby. When synchronized it derives phase from the seconds
+counter. Otherwise it sleeps between toggles. The driver uses logical
+zero for off. The Pico 2 USB button example drives the onboard
+GP25 LED directly. The LED control example leaves the status task disabled
+so register 32 has exclusive control of the LED.
 
-## Status LED
+## OperationControl
 
-Driven by the same per-second tick the clock publishes, so every device
-on the bench blinks in unison when sync is healthy. A 4 Hz free-running
-blink is the explicit "unsynced" tell. Gated by `VISUAL_EN` and
-`OPLED_EN` in OperationControl.
+The boot value is `0xE4` (Standby). Both CDC transports clear the two
+mode bits on a line-state notification with DTR high. The other bits
+remain unchanged.
 
-## Heartbeat
-
-Publishes an `R_HEARTBEAT` (U16: bit 0 `IS_SYNCHRONIZED`, bit 1
-`IS_ACTIVE`) EVENT at 1 Hz when `OperationControl.HEARTBEAT_EN` (bit 2)
-is set and the device is in Active mode. If only `ALIVE_EN` (bit 7,
-deprecated) is set, it emits `R_TIMESTAMP_SECOND` (U32) instead.
-
-## Operation mode gating
-
-Per Device.md §Operation Mode, events MUST NOT be sent in Standby:
-
-- `EventSource.run` drops entries when `OP_MODE != Active`.
-- The heartbeat task does the same.
-- The ring still drains, so a backlog can't grow.
-
-## MUTE_RPL
-
-When set, the dispatcher suppresses _every_ reply (READ, WRITE, errors,
-the DUMP sequence). State-changing writes still take effect.
-
-## DUMP
-
-A WRITE to `OperationControl` with the DUMP bit set sends the WRITE
-reply _first_, then one READ reply per readable register, then
-auto-clears the DUMP bit (Device.md §Request-Reply).
-
-## Connected / NotConnected
-
-`HarpDevice` auto-installs a CDC line-state callback that drops
-`OP_MODE` to STANDBY on DTR-high (host opens the port), so the host
-never sees stale events from a previous session.
+- Mute suppresses READ, WRITE and error replies, including the DUMP
+  sequence. Writes can still change state. The dispatcher checks mute
+  after a control write, so setting it silences the acknowledgment.
+- A successful unmuted DUMP write queues its WRITE reply first. The
+  dispatcher clears DUMP before reading registers, so the dumped control
+  byte shows the bit clear. Each readable register gets a timestamped reply.
+- The ring drain and heartbeat check Active mode. Direct `device.emit`
+  calls require application-level gating. Mute does not disable events.
 
 ## Dual-core (RP2)
 
-On RP2040 / RP2350, `device.start_on_core1(setup)` runs the framework on
-core 1 and returns, leaving core 0 to the application. The rp2 port runs
-`_thread` on core 1 **without a GIL**, so the two cores truly run in
-parallel and nothing shared between them is protected implicitly. The
-design: core 1 owns the whole framework, and core 0 uses a small
-cross-core API.
+Use [example_dual_core.py](../example/example_dual_core.py) with
+`device.start_on_core1(setup)`. The RP2350 build used for testing
+runs the cores without a shared interpreter lock.
 
-**Core 1 owns:** the asyncio loop, dispatcher, TX/RX, sync, LED,
-heartbeat, every register handler, every `@device.task`, and the UARTs
-created in `setup` (a UART's IRQ is serviced by the core that constructed
-it).
+| Core | Responsibilities |
+| --- | --- |
+| 0 | Bind GPIO interrupts before startup, run the blocking application and use the cross-core helpers. |
+| 1 | Create UARTs inside `setup(device)`, run asyncio, dispatch requests and handle events. |
 
-**Pins are bound on core 0.** On rp2 the GPIO bank interrupt is enabled
-only in core 0's NVIC. A `pin.irq()` made on core 1 routes the pin to
-core 1, where it never fires (verified on MicroPython 1.29, RP2350), so
-`bind_pin_event` raises if called there. Core 0's IRQ only timestamps
-the edge and pushes it onto the ring; core 1 encodes and sends it.
+Use UART for data. Dedicated CDC requires single-core operation.
+The framework rejects `bind_pin_event` on core 1. On the tested board,
+GPIO interrupts bound there did not fire.
 
-**Core 0 may use:**
+- Keep core 0 work in a function. Adding module globals while core 1 is
+  looking up names can resize the shared dictionary. Check
+  `device.core1_error` periodically and allow the second core time to run.
+- Use only one producer for each `post(value)` function. A post sends an
+  event. Use `write_reg` separately when host reads need the latest value.
+- `read_reg` and `write_reg` share a lock with the dispatcher's synchronous
+  storage operations. The lock does not cover arbitrary handler code.
+  Avoid competing writers to the same storage.
+- `timestamp_now()` reads the clock anchor with a sequence counter.
+  Anchor writers run on the framework core. Reads retry up to 64 times when a write is
+  in progress. An interrupted writer can outlast that limit. Avoid clock queries in a hard IRQ on the writer's core.
+- The mailbox forwards pin-driven task transitions to core 1. In
+  single-core mode the equivalent work uses `micropython.schedule`.
+  Keep asyncio calls and direct event emission on the framework core.
 
-| API                                   | Why it is safe                                                            |
-| ------------------------------------- | ------------------------------------------------------------------------- |
-| `post(value)` from `add_posted_event` | Lock-free single-producer ring + `ThreadSafeFlag`, drained on core 1.     |
-| `read_reg` / `write_reg`              | Take `device.reg_lock`, which the dispatcher holds while copying/storing. |
-| `timestamp_now()` / `clock.now()`     | Read-only, seqlock-consistent clock read (see below).                     |
-| `core1_error`                         | Plain attribute, set if the loop dies.                                    |
-
-**Core 0 must not:**
-
-- **Create module globals once core 1 is running.** Put the application
-  loop in a function. Without a GIL, inserting a global can resize a
-  module's dict while core 1 is looking up a name in it. Core 1's tasks
-  defined in that module then die with a spurious `NameError` (seen on
-  hardware with core 0 code at module level). Reassigning existing
-  globals is fine.
-- Use asyncio at all: the loop's state is module-global and belongs to
-  core 1.
-- Call `emit()` or `bind_event_register` closures (they touch the slab
-  pool and queues), or write `reg.storage` directly.
-
-Supporting changes:
-
-- **Clock seqlock.** `now()` used to re-anchor `(_seconds, _epoch_us)`
-  as a side effect, and two cores doing that could tear the pair (a
-  ±1 s timestamp jump). Reads are now pure: the anchor is written only
-  by `apply_sync`, `set_seconds`, and `maintain()` (called by
-  `second_ticker`), all on core 1, under an odd/even sequence counter.
-  Readers retry if a write was in progress.
-- **Mailbox.** MicroPython runs `micropython.schedule` callbacks only on
-  the main thread (core 0, verified on hardware), so the `TaskSequence` / `bind_pin_event(task=)`
-  path would have started tasks on core 0 against core 1's loop. In
-  dual-core mode `device.mailbox` instead pushes `(fn_id, arg)` onto a
-  ring drained by a core 1 task.
-
-Limits to be aware of:
-
-- **Prefer `UartTransport`.** USB (TinyUSB and the `usb.device.cdc`
-  driver callbacks) is serviced on core 0, so with `CdcTransport` a busy
-  core 0 stalls Harp traffic.
-- **Reply latency.** Both cores share the flash XIP cache, the bus and
-  the allocator, so core 0's activity slows core 1. In `hw_dual_core.py`
-  (RP2350 at 150 MHz, in-memory transport) a READ round trip took
-  4.3 ms single-core, and on dual-core: 5.6 ms mean / 6.8 ms worst with
-  core 0 napping, 5.5 / 7.7 ms with core 0 churning the GC, and
-  7.0 / 23 ms with core 0 spinning in a tight loop. Sleep, don't spin.
-  Event timestamps are unaffected because they are captured in the IRQ.
-- **Cross-core wake-up.** A `ThreadSafeFlag` set on core 0 wakes a core 1
-  task in about 270 µs (median, 340 µs worst).
-- **Flash writes pause the other core.** NVM saves (core 1) briefly
-  freeze core 0.
-- RP2 only: ESP32 and STM32 threads run under a GIL.
-
-On-device checks: [`test/hw_dual_core.py`](../test/hw_dual_core.py) (see [TESTING.md](TESTING.md)).
-
----
-
-## Performance
-
-The hot paths use the speed-Python toolkit:
-
-- **`_checksum` is `@micropython.viper`** — runs as native machine code
-  with C-style integer typing. ~5–10× faster than a Python loop on
-  viper-capable ports (RP2 / ESP32 / STM32). Falls back to a plain
-  Python loop on builds without viper, and on a CPython test harness.
-- **`encode_into`, `parse_header`, `Clock._compute`,
-  `_convert_to_harp_ts`, and the IRQ ring `push_irq` are
-  `@micropython.native`** — bytecode-free Python overhead between bulk
-  operations.
-- **All long-lived async loops cache attribute lookups** and bound
-  methods as locals before entering their `while True:` —
-  `LOAD_FAST` instead of `LOAD_ATTR` per iteration.
-- **Module-level integer constants are wrapped in `const(...)`** so
-  they're inlined at compile time.
-- **`time.ticks_us()` is captured _inside the IRQ_**, not at
-  message-encoding time, so timestamp accuracy is bounded by IRQ entry
-  latency (~single-digit µs on RP2040), not by asyncio scheduling.
-- **TX coalescing**: when multiple slabs are queued, the TX task
-  chains memoryviews into back-to-back writes. Most CDC stacks pack
-  consecutive small writes into one USB packet.
-
-## Port matrix
-
-| Port            |       Cdc       | Uart | Sync UART | Hard IRQ |
-| --------------- | :-------------: | :--: | :-------: | :------: |
-| RP2040 / RP2350 |  ✅ (MP ≥1.23)  |  ✅  |    ✅     |    ✅    |
-| ESP32-S2 / S3   | ⚠ port-specific |  ✅  |    ✅     |    ⚠     |
-| STM32 (Pyboard) |       n/a       |  ✅  |    ✅     |    ✅    |
-
-ESP32 hard IRQs have stricter restrictions; `bind_pin_event` falls back
-to soft IRQ semantics if `hard=True` raises. UART IRQ semantics also
-differ on ESP32 — `sync_task` falls back to a polling loop automatically
-if `uart.irq()` raises.
+See [Testing](TESTING.md) for the dual-core checks and separate
+measurements of core processing time and host round trips.

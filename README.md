@@ -3,146 +3,143 @@
 [![GitHub release](https://img.shields.io/github/v/release/SainsburyWellcomeCentre/micropython-microharp?style=flat-square&cacheSeconds=3600)](https://github.com/SainsburyWellcomeCentre/micropython-microharp/releases)
 [![GitHub issues](https://img.shields.io/github/issues/SainsburyWellcomeCentre/micropython-microharp?style=flat-square)](https://github.com/SainsburyWellcomeCentre/micropython-microharp/issues)
 
-Async MicroPython implementation of the [Harp protocol](https://github.com/harp-tech/protocol):
-8-bit binary message framing, sync clock discipline, register-based
-device model, and timestamped events. Designed for low-jitter I/O on
-RP2040/RP2350/ESP32 and any other MicroPython port with USB CDC or UART.
+An asyncio-based [Harp](https://github.com/harp-tech/protocol) device library for MicroPython.
+Expose registers, timestamp GPIO edges and synchronize devices over UART.
+On RP2, the library accelerates ordinary streams and offers a dedicated USB CDC transport.
 
-## Documentation
+## Quick start on Raspberry Pi Pico 2
 
-| Document                               | What it covers                                                |
-| -------------------------------------- | ------------------------------------------------------------- |
-| [TRANSPORTS.md](doc/TRANSPORTS.md)     | CDC / UART / custom transports + slab pool tuning.            |
-| [TASKS.md](doc/TASKS.md)               | `@device.task` patterns, pin events, custom event sources.    |
-| [API.md](doc/API.md)                   | Public API reference: `HarpDevice`, payload types, registers. |
-| [ARCHITECTURE.md](doc/ARCHITECTURE.md) | Internals: clock sync, IRQ bridge, slab pool, performance.    |
-| [TESTING.md](doc/TESTING.md)           | Running the CPython unit tests and adding new ones.           |
+The examples target the standard non-wireless Raspberry Pi Pico 2 (RP2350).
+Use the [Pico 2 MicroPython firmware](https://micropython.org/download/RPI_PICO2/).
 
-## Install
+The USB examples use MicroPython with `asyncio`, Viper and `machine.USBDevice`.
+The UART examples need no runtime USB interface.
+The [reference measurements](doc/TESTING.md) used MicroPython 1.29.0.
+The USB examples set `REPL = False` at the top. This gives Harp the only
+USB serial port while the application runs. Set `REPL = True` before
+starting the app to keep a separate USB REPL for debugging and `mpremote`.
 
-Install via [`mip`](https://docs.micropython.org/en/latest/reference/packages.html)
-(MicroPython's package manager). The dependency on `usb-device-cdc` is
-declared in `package.json` and pulled in automatically:
+| Application setting | USB REPL | Harp CDC |
+| --- | --- | --- |
+| `REPL = False` (default) | Off | COM8 |
+| `REPL = True` | COM8 | COM9 |
+
+These are example Windows port assignments. Check yours with
+`python -m serial.tools.list_ports` after the device reconnects.
+Use COM8 for installation while the firmware REPL is available.
+Close serial monitors before running `mpremote`. On Windows the board may
+disconnect during the first soft reset. Wait for COM8 to reappear, then
+repeat the command.
+
+### Install this checkout
+
+From the repository root, install the host tools and the local package.
+The [manifest](package.json) includes the `usb-device-cdc` dependency.
+Installing it with `mip` requires network access on the host.
 
 ```bash
-mpremote mip install github:SainsburyWellcomeCentre/micropython-microharp
+python -m pip install mpremote pyserial
+mpremote connect COM8 mip install package.json
 ```
 
-For a local development install, copy the package directory to the
-board and one of the examples as `main.py`.
+By default `mip` installs under `/lib`. If your board already loads
+`/microharp` from the root, update that copy instead. With the USB
+dependency already present, the following PowerShell command updates the
+existing directory without nesting another `src` folder inside it.
 
-Note: `mpremote cp` does not resolve `package.json` dependencies, so
-install `usb-device-cdc` explicitly first:
-
-```bash
-mpremote mip install usb-device-cdc
-mpremote cp -r src :microharp
-mpremote cp example/example_secondary_cdc.py :main.py
-mpremote reset
+```powershell
+$modules = Get-ChildItem -Path src -Filter *.py | ForEach-Object { "src/$($_.Name)" }
+mpremote connect COM8 cp @modules :microharp/
 ```
 
-If the board already has a `microharp` folder, delete it first
-(`mpremote rm -r :microharp`). Otherwise `cp -r` copies into it and the
-files end up in `microharp/src/`.
+To install the published repository instead of the local checkout, use
+`mpremote connect COM8 mip install github:SainsburyWellcomeCentre/micropython-microharp`.
+Check which copy is loaded with
+`mpremote connect COM8 exec "import microharp; print(microharp.__file__)"`.
 
-For a fully offline install, vendor the dependency on-device first, then
-use the copy commands above.
+### Start a device
 
-## Quick start
+This minimal app requires no GPIO wiring. Save it as `main.py` on the board
+or choose a complete example below. Register 32 accepts unsigned 16-bit
+reads and writes.
 
 ```python
 import asyncio
-from machine import Pin, UART
-from usb.device.cdc import CDCInterface
-import usb.device
-from microharp import HarpDevice, CdcTransport, PT_U8
+from microharp import HarpDevice
+from microharp.usb_cdc import UsbCdcTransport
 
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
-
-device = HarpDevice(
-    transport     = CdcTransport(cdc),
-    sync_uart     = UART(1, baudrate=100_000, rx=Pin(5), timeout=0),
-    led_pin       = Pin(25, Pin.OUT),
-    who_am_i      = 1234,
-    device_name   = b"my-harp",
-)
-
-button = Pin(14, Pin.IN, Pin.PULL_UP)
-
-@device.on_read(address=32, payload_type=PT_U8, name="DigitalInput")
-async def read_di(reg):
-    reg.storage[0] = button.value()
-
-device.bind_pin_event(button, address=32, payload_type=PT_U8,
-                      trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING)
-
+REPL = False  # Set True during development to keep USB access to mpremote.
+device = HarpDevice(UsbCdcTransport(repl=REPL), who_am_i=1234, device_name=b"my-harp")
+device.add_u16(32, name="Setpoint")
 asyncio.run(device.run())
 ```
 
-Harp traffic runs on the secondary CDC (`/dev/ttyACM1`); the REPL stays
-accessible on `/dev/ttyACM0`. Requires MicroPython ≥ 1.23 with the
-`usb.device.cdc` module (pulled in automatically by `mip install`).
+**For development, set `REPL = True` in the [button example](example/example_secondary_cdc.py)
+before copying it to `main.py`.** The commands below assume this setting.
+Back up any existing `main.py` first. With the default off, each reboot
+starts Harp alone and USB `mpremote` cannot edit the running app. Keep
+a recovery path before making that configuration permanent.
 
-> **Why not `sys.stdin` / `sys.stdout`?**  
-> The REPL CDC intercepts `0x03` (Ctrl-C → `KeyboardInterrupt`) and
-> `0x04` (Ctrl-D → soft reset) at the C firmware level, before MicroPython’s
-> Python layer ever sees the byte. `PT_U32 = 0x04`, so any message
-> targeting a U32 register would instantly reset the device. DTR assertion
-> when the host opens the port also triggers a firmware reset. These are
-> impossible to intercept from Python. `CdcTransport` uses a separate
-> CDC interface that has none of these restrictions.
-> See [doc/TRANSPORTS.md](doc/TRANSPORTS.md) for details.
-
-## Layout
-
-```text
-src/              the package (installed on the board as microharp/)
-  __init__.py     public API
-  framing.py      encode/decode + viper checksum
-  clock.py        Clock + sync_task (UART RX of sync packets)
-  transport.py    Cdc / Uart / generic Stream transports + slab pool
-  registers.py    RegisterEntry, RegisterBank, common registers 0..19
-  nvm.py          File-backed non-volatile register storage
-  dispatch.py     routes parsed frames to register handlers
-  events.py       IRQ ring + EventSource (timestamp-at-IRQ)
-  led.py          status LED task, clock-synchronized when locked
-  heartbeat.py    1 Hz heartbeat EVENT when enabled
-  device.py       HarpDevice — top-level orchestrator + HOFs
-  queue.py        small asyncio queue
-example/          nine runnable examples (see below)
-test/             CPython unit tests + host-side benchmark (benchmark.py)
-doc/              documentation (TRANSPORTS, TASKS, API, ARCHITECTURE, TESTING)
-package.json      mip metadata + dependency declaration
+```bash
+mpremote connect COM8 cp example/example_secondary_cdc.py :main.py
+mpremote connect COM8 reset
+python test/benchmark.py --port COM9 --listen 5
 ```
+
+The host client reads registers, requests a dump, times reads and writes,
+then listens for events in Active mode. It attempts to restore Standby
+on exit. A Harp client can write `0xE5` to OperationControl (address 10)
+to enable Active mode with the default flags, or `0xE4` to return to Standby.
 
 ## Examples
 
-Nine `example_*.py` files in [`example/`](example/) cover the common cases:
+Run one script at a time. The seven single-core USB examples create their
+own Harp CDC. The UART examples use UART0 at 921600 baud, 8N1.
+All nine accept optional clock sync on UART1 RX, GP9 at 100000 baud.
+Set `sync_uart=None` or omit the assignment when the input is unused.
 
-| File                           | What it shows                                                                    |
-| ------------------------------ | -------------------------------------------------------------------------------- |
-| `example_secondary_cdc.py`     | Minimal setup — `CdcTransport`, digital input EVENT, REPL on `/dev/ttyACM0`.     |
-| `example_uart.py`              | Hardware UART transport (FTDI / device-to-device).                               |
-| `example_periodic_event.py`    | 10 Hz ADC → EVENT via a `@device.task` loop.                                     |
-| `example_led_control.py`       | R/W register driving a user LED (off / on / blink) via `on_write` + task loop.   |
-| `example_custom_task.py`       | Three `@device.task` patterns: plain loop, per-second tick, task with arguments. |
-| `example_button_controller.py` | Button spawns/cancels a worker task — declarative `task=` API.                   |
-| `example_3state_timeout.py`    | Three-state sequence with per-state timeouts and error EVENTs.                   |
-| `example_motor_chain.py`       | Motor-control sequence with chained cancellation and sticky errors.              |
-| `example_dual_core.py`         | RP2: Harp on core 1 (UART), blocking application on core 0 posting EVENTs.       |
+### Pico 2 wiring
 
-## Port matrix
+The examples pass GPIO numbers to `Pin`. Use the physical pin column when
+wiring the board. See the [Raspberry Pi board guide](https://www.raspberrypi.com/documentation/microcontrollers/pico-series.html)
+and [Pico 2 board definitions](https://github.com/raspberrypi/pico-sdk/blob/master/src/boards/include/boards/pico2.h).
 
-| Port            |       Cdc       | Uart | Sync UART | Hard IRQ |
-| --------------- | :-------------: | :--: | :-------: | :------: |
-| RP2040 / RP2350 |  ✅ (MP ≥1.23)  |  ✅  |    ✅     |    ✅    |
-| ESP32-S2 / S3   | ⚠ port-specific |  ✅  |    ✅     |    ⚠     |
-| STM32 (Pyboard) |       n/a       |  ✅  |    ✅     |    ✅    |
+| Function | GPIO | Physical pin | Connection |
+| --- | --- | --- | --- |
+| Onboard LED | GP25 | Onboard | Active high, no wiring needed |
+| Button | GP27 | 32 | Switch to GND, internal pull-up |
+| Simulated motor cancel | GP28 | 34 | Active high, internal pull-down |
+| ADC0 | GP26 | 31 | Analog input |
+| UART0 TX / RX | GP0 / GP1 | 1 / 2 | Adapter RX / TX and a shared ground |
+| Optional UART1 RX | GP9 | 12 | Sync input and a shared ground |
 
-ESP32 hard IRQs have stricter restrictions; `bind_pin_event` falls back
-to soft IRQ semantics if `hard=True` raises. See
-[doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) for the per-port story.
+### Example scripts
+
+| Example | What to try |
+| --- | --- |
+| [USB CDC button](example/example_secondary_cdc.py) | Read register 32 or watch GP27 edges. GP25 shows device status. |
+| [LED control](example/example_led_control.py) | Write 0, 1 or 2 to register 32 for off, on or blink. Controls the onboard GP25 LED directly. |
+| [Periodic ADC](example/example_periodic_event.py) | Sample GP26 at a nominal 10 Hz and read U16 register 33. |
+| [Custom tasks](example/example_custom_task.py) | Watch registers 34–36 for a counter, clock seconds and a threshold crossing. |
+| [Button controller](example/example_button_controller.py) | Hold GP27 low to run a worker, then release to cancel. |
+| [Three-state sequence](example/example_3state_timeout.py) | Use GP27 or write register 33. Read the latest timeout code at 34. |
+| [Simulated motor](example/example_motor_chain.py) | Start on GP27, change direction on GP28 and clear sticky errors at register 34. |
+| [UART](example/example_uart.py) | Use GP0 TX and GP1 RX for Harp and GP27 for the button. |
+| [Dual core](example/example_dual_core.py) | Run UART Harp on core 1. Core 0 samples GP26 and posts threshold crossings. |
+
+## Documentation
+
+- [Release notes](CHANGELOG.md) cover changes since v2.3.0 and USB migration.
+- [API reference](doc/API.md) covers registers, data types, storage and the clock.
+- [Transports](doc/TRANSPORTS.md) covers dedicated and buffered CDC, UART and custom streams.
+- [Tasks and events](doc/TASKS.md) covers interrupts, event packing, guards and timeouts.
+- [Architecture](doc/ARCHITECTURE.md) explains the three request paths and dual-core rules.
+- [Testing](doc/TESTING.md) separates library timing from host round trips.
+
+Run `python -B test/test.py` for the host suite or `python -B test/test.py -k events -v`
+for event tests. The [RP2 scripts](test/board/) run separately through COM8.
+
+The package sources live in [src/](src/). On the board the package is named `microharp`.
 
 ## License
 

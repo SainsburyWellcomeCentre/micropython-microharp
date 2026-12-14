@@ -1,26 +1,13 @@
-"""Dual-core (RP2040 / RP2350): Harp on core 1, application on core 0.
+"""Run Harp on RP2 core 1 and a blocking ADC loop on core 0.
 
-The framework, its asyncio loop, the Harp UART and the sync UART live
-on core 1.  The input pin is bound on core 0 (rp2 GPIO IRQs only fire
-there); its IRQ just timestamps the edge and hands it to core 1.  Core 0
-runs ordinary blocking code (no asyncio) and talks to the framework only
-through the cross-core API:
+Harp uses UART0 TX GP0 and RX GP1 at 921600 baud, 8N1. Optional sync
+uses UART1 RX GP9 at 100000 baud. Connect a button from GP27 to ground
+and an analog signal to GP26. The USB REPL remains on core 0.
 
-    post = device.add_posted_event(...)   # post(value): EVENT from core 0
-    device.write_reg(addr, value)          # update a register atomically
-    device.read_reg(addr)                  # consistent copy of a register
-    device.timestamp_now()                 # Harp (seconds, ticks)
-
-UART transport is used deliberately: USB CDC is serviced by core 0, so a
-busy core 0 would stall Harp traffic.  See doc/ARCHITECTURE.md
-(Dual-core) for the full rules.
-
-Wiring (Pico example):
-    Harp data UART : UART(0) TX=GP0, RX=GP1, 921 600 baud, 8N1
-    Sync UART      : UART(1) RX=GP5, 100 000 baud, 8N1
-    Status LED     : GP25
-    Input pin      : GP14 with pull-up, IRQ on both edges -> EVENT @ 32
-    Analog input   : ADC0 (GP26), sampled on core 0 -> EVENT @ 33
+Register 32 reads the pin and reports both edges in Active mode. U16
+register 33 holds the latest sample and posts events on threshold crossings.
+Register 34 is the writable U16 threshold, initially 30000. Only core 0
+posts samples. See doc/ARCHITECTURE.md for the cross-core access rules.
 """
 
 import time
@@ -47,13 +34,12 @@ device.write_reg(ADDR_THRESHOLD, 30_000)
 def setup(dev):
     """Runs on core 1: UARTs created here have their IRQs on core 1."""
     dev.transport = UartTransport(UART(0, baudrate=921_600, tx=Pin(0), rx=Pin(1), timeout=0))
-    dev.sync_uart = UART(1, baudrate=100_000, rx=Pin(5), timeout=0)
-    dev.led_pin = Pin(25, Pin.OUT)
+    dev.sync_uart = UART(1, baudrate=100_000, rx=Pin(9), timeout=0)
 
 
 # Pin IRQs must be set up on core 0; events still go out from core 1.
 device.bind_pin_event(
-    Pin(14, Pin.IN, Pin.PULL_UP),
+    Pin(27, Pin.IN, Pin.PULL_UP),
     address=ADDR_DIGITAL_IN,
     payload_type=PT_U8,
     trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING,
@@ -65,18 +51,23 @@ device.bind_pin_event(
 # Keep it in a function: once core 1 runs, new *module globals* must not be
 # created (no GIL — resizing this module's dict races core 1's name lookups).
 def app():
-    adc = ADC(26)
+    adc = ADC(Pin(26))
     above = False
     while True:
         if device.core1_error is not None:
             raise device.core1_error
         level = adc.read_u16()
+        device.write_reg(ADDR_ANALOG_IN, level)
         threshold = int.from_bytes(device.read_reg(ADDR_THRESHOLD), "little")  # host-writable
         if (level > threshold) != above:  # post on threshold crossings only
-            above = not above
+            above = level > threshold
             post_analog(level)
         time.sleep_ms(1)  # sleeping (not spinning) keeps core 1's latency low
 
 
-device.start_on_core1(setup)
-app()
+def main():
+    device.start_on_core1(setup)
+    app()
+
+
+main()

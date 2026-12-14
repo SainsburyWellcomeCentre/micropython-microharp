@@ -1,38 +1,13 @@
-"""HarpDevice — top-level orchestrator with high-level helpers.
+"""HarpDevice combines registers, transport, clock and asyncio tasks.
 
-Replaces the boilerplate of wiring up Clock, RegisterBank, SlabPool,
-queues, transport, dispatcher, sync/LED/heartbeat tasks, and event
-sources.  Application code becomes:
+Minimal RP2 application using a dedicated Harp CDC interface::
 
-    from microharp import HarpDevice, CdcTransport, PT_U8, READ_ONLY, EVENT
-    from machine import Pin, UART
-    from usb.device.cdc import CDCInterface
-    import usb.device
+    import asyncio
+    from microharp import HarpDevice
+    from microharp.usb_cdc import UsbCdcTransport
 
-    cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-    usb.device.get().init(cdc, builtin_driver=True)
-
-    device = HarpDevice(
-        transport   = CdcTransport(cdc),
-        sync_uart   = UART(1, baudrate=100_000, rx=Pin(5)),
-        led_pin     = Pin(25, Pin.OUT),
-        who_am_i    = 1234,
-        device_name = b"my-harp",
-    )
-
-    @device.on_read(address=32, payload_type=PT_U8, name="DigitalInput")
-    async def read_di(reg):
-        reg.storage[0] = button.value()
-
-    device.bind_pin_event(button, address=32, payload_type=PT_U8,
-                          trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING)
-
-    @device.task
-    async def my_extra_loop():
-        while True:
-            await asyncio.sleep(1)
-            ...
-
+    device = HarpDevice(UsbCdcTransport(), who_am_i=1234)
+    device.add_u16(32, name="Setpoint")
     asyncio.run(device.run())
 """
 
@@ -212,16 +187,11 @@ class HarpDevice:
         self.reg_lock = None
         self.core1_error = None
 
-        # A CdcTransport exposing set_line_state_cb is hooked up in run()
-        # so the device drops to STANDBY on DTR-high (no stale events from
-        # a previous session) — pattern adopted from microharp v2.
-
     def _line_state_cb(self, line_state: int):
         """Called by the CDC stack on DTR/RTS state change.
 
-        DTR-high (bit 0) means the host has just opened the port.  Clear
-        OP_MODE to STANDBY and disable heartbeat — the host will write
-        OperationControl explicitly when it wants events.
+        When DTR is high, reset the mode bits to Standby. Preserve
+        heartbeat, visual, mute and other flags.
         """
         if line_state & 0x01:
             op = self.bank.get(R_OPERATION_CONTROL)
@@ -357,7 +327,7 @@ class HarpDevice:
         """Create + return an EventSource for an application register.
 
         `pack(payload_word, scratch) -> n_bytes` controls how the IRQ's
-        32-bit word becomes the on-wire payload.  Default packs as U8.
+        low 24 bits become the on-wire payload.  Default packs as U8.
         """
         # If no register exists, create one as READ_ONLY|EVENT.
         if self.bank.get(address) is None:
@@ -382,19 +352,11 @@ class HarpDevice:
     def add_periodic_event(self, address: int, payload_type: int, period_ms: int, *, pack=None, port: int = 255):
         """Emit an EVENT for `address` every `period_ms` ms.
 
-        Implemented as a drift-corrected asyncio task — no `machine.Timer`
-        is consumed, and the body runs in normal task context (so you
-        could swap in any logic you like by setting a custom `pack`).
-        Wake jitter is bounded by the asyncio loop period (~1 ms typical,
-        well below Harp's 32 µs tick where it matters).  Timestamp
-        accuracy is preserved because `EventSource.emit()` captures
-        `_ticks_us()` *inside the call*, not at the scheduler wake.
-
-        For sub-millisecond precision (kHz sampling, encoder polling,
-        etc.) construct your own `machine.Timer` and call the returned
-        EventSource's `.emit(payload_word)` from its callback.
-
-        Returns the EventSource.
+        Return an EventSource and schedule a drift-corrected task. The
+        task emits storage[0] immediately and on subsequent deadlines.
+        It skips on_read and the default packer writes a single byte.
+        The timestamp reflects the actual call, including scheduling
+        delays. For timer-driven sampling use add_event_source directly.
         """
         src = self.add_event_source(address, payload_type, port=port, pack=pack)
 
@@ -467,9 +429,9 @@ class HarpDevice:
         Optional `task` is a coroutine factory (callable returning a
         coroutine).  When the pin transitions to `active_level`, the
         framework starts a new task from `task()`; on the opposite
-        transition it cancels that task.  Create/cancel happen via
-        `micropython.schedule` — the IRQ stays allocation-free and no
-        always-on controller task is added.  `active_level` defaults to
+        transition it cancels that task.  The mailbox defers task management
+        to the loop using `micropython.schedule` on one core or a ring
+        in dual-core mode.  `active_level` defaults to
         0 (active-low, matches `Pin.PULL_UP`).  Example::
 
             async def worker():
@@ -477,14 +439,14 @@ class HarpDevice:
                     print("running")
                     await asyncio.sleep_ms(200)
 
-            device.bind_pin_event(button, ..., task=worker)
+            device.bind_pin_event(button, trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, task=worker)
 
         Optional `sequence` (a `TaskSequence`) drives a multi-state
         machine from the same IRQ.  Requires `level_state`, a dict
         mapping pin level (0/1) to state name::
 
             sequence = device.add_task_sequence(states={"A": taskA, "B": taskB})
-            device.bind_pin_event(button, ...,
+            device.bind_pin_event(button, trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING,
                                   sequence=sequence,
                                   level_state={0: "A", 1: "B"})
 
@@ -684,7 +646,8 @@ class HarpDevice:
 
         Use when you don't have an IRQ source — e.g. emitting from a
         polling task or in response to a subsystem callback.  Timestamp
-        is captured at the moment of this call (not at IRQ).
+        is captured when the coroutine runs. Check Active mode in your
+        task and update storage separately if host reads need the value.
         """
         from .framing import MSG_EVENT, encode_into
 
@@ -721,14 +684,8 @@ class HarpDevice:
         """Create a `READ_ONLY | EVENT` register and return an
         `async emit(value)` closure.
 
-        No always-on drain task — every call enqueues one EVENT frame
-        via the standard ad-hoc emit path.  The returned closure bakes
-        in the address and payload type so the caller passes only the
-        value::
-
-            emit_error = device.bind_event_register(0x22, PT_U8, name="Error")
-            ...
-            await emit_error(1)        # send EVENT 0x22 with payload byte 1
+        This uses the direct emit path without a drain task. Callers
+        handle Active-mode checks and register storage updates.
         """
         if self.bank.get(address) is None:
             self.add_register(
@@ -752,8 +709,8 @@ class HarpDevice:
         Written values not present in `mapping` are silently ignored (no
         transition, no cancel).  To map a value to "transition to idle",
         include it explicitly with value `None` (e.g. `{1: "A", 0: None}`).
-        Storage mirrors the most-recently-written value so READs return
-        current state.
+        Use PT_U8. Only the first byte is handled. A READ reports the
+        most recent host command even if the transition was rejected.
         """
         reg = self.add_register(address, payload_type, access=READ_WRITE, name=name)
 
@@ -900,21 +857,8 @@ class HarpDevice:
         Create the transport and sync UART there: a UART's IRQ is serviced
         by the core that constructed it.  Bind pins (`bind_pin_event`) on
         core 0 instead — rp2 GPIO IRQs set up on core 1 never fire; their
-        events still reach core 1 through the IRQ ring::
-
-            def setup(dev):
-                dev.transport = UartTransport(UART(0, 1_000_000, tx=Pin(0), rx=Pin(1)))
-                dev.sync_uart = UART(1, 100_000, rx=Pin(5))
-
-            device = HarpDevice(None, who_am_i=1234)
-            device.bind_pin_event(Pin(14, Pin.IN, Pin.PULL_UP), address=32, ...)
-            def app():               # core 0: plain blocking code, no asyncio
-                while True:
-                    post_value(adc.read_u16() >> 8)
-                    time.sleep_ms(10)
-
-            device.start_on_core1(setup)
-            app()
+        events reach core 1 through the IRQ ring. See the complete
+        setup in example/example_dual_core.py.
 
         Rules for code on core 0 (see doc/ARCHITECTURE.md, Dual-core):
           * Run it inside a function, and create no new module globals
@@ -922,7 +866,7 @@ class HarpDevice:
             resize the module dict while core 1 looks up a name in it
             (a spurious NameError kills the loop — seen on hardware).
           * No asyncio — the event loop belongs to core 1.
-          * Bind pins (`bind_pin_event`) here, before or after start.
+          * Bind pins (`bind_pin_event`) on core 0 before starting core 1.
           * Talk to the framework only via `post` functions from
             `add_posted_event`, `read_reg` / `write_reg`, and
             `timestamp_now()`.  Never `emit()` / `bind_event_register`.
@@ -969,15 +913,34 @@ class HarpDevice:
         # All registers exist now: restore NONVOLATILE values from NVM and
         # publish the boot source (BOOT_EE / BOOT_DEF) in R_RESET_DEV.
         apply_boot_state(self.bank, self.nvm)
-        tasks: list = [
-            usb_rx_task(self.transport, self.decoder, self.rx_q, self.slabs),
-            usb_tx_task(self.transport, self.tx_q, self.slabs),
-            dispatch_task(self.dispatcher),
-            heartbeat_task(self.clock, self.bank, self.tx_q, self.slabs),
-            # Drives the per-second tick whether or not a sync master is
-            # present — required for HEARTBEAT_EN per spec.
-            second_ticker(self.clock),
-        ]
+        bind = getattr(self.transport, "_bind_harp", None)
+        if bind is not None:
+            bind(self.dispatcher, self.decoder)
+
+        # A transport with its own Harp binding owns the request path.
+        # Dual-core access still goes through the lock-aware dispatcher.
+        pump = None
+        if bind is None and self.dispatcher.lock is None and hasattr(self.tx_q, "unfinished"):
+            import sys
+
+            if sys.platform == "rp2":
+                try:
+                    from .fast import StreamPump
+                except (ImportError, AttributeError, SyntaxError, NotImplementedError):
+                    pass  # stripped builds without native/Viper support
+                else:
+                    pump = StreamPump(self.transport, self.dispatcher, self.decoder)
+        if pump is None:
+            tasks = [
+                usb_rx_task(self.transport, self.decoder, self.rx_q, self.slabs),
+                usb_tx_task(self.transport, self.tx_q, self.slabs),
+                dispatch_task(self.dispatcher),
+            ]
+        else:
+            tasks = [pump.run(), usb_tx_task(pump, self.tx_q, self.slabs)]
+        tasks.append(heartbeat_task(self.clock, self.bank, self.tx_q, self.slabs))
+        # Drives heartbeat ticks even without a sync master.
+        tasks.append(second_ticker(self.clock))
         if self.sync_uart is not None:
             tasks.append(sync_task(self.sync_uart, self.clock))
         if self.led_pin is not None:

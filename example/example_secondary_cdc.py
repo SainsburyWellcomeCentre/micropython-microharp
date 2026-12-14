@@ -1,43 +1,27 @@
-"""Production-grade setup: Harp on a secondary CDC, REPL preserved.
+"""Harp over USB CDC on Raspberry Pi Pico 2.
 
-Uses the upstream `usb-device-cdc` package (auto-installed via mip as a
-microharp dependency) to expose a *second* CDC interface dedicated to
-Harp traffic.  The host then sees:
-
-    /dev/ttyACM0   <- REPL  (Thonny / mpremote / serial monitor)
-    /dev/ttyACM1   <- Harp  (the application talks here)
-
-Requires MicroPython >= 1.23 with the `usb.device.cdc` module.
-
-The DTR-high callback (auto-installed by HarpDevice when a CdcTransport
-is detected) drops OP_MODE to STANDBY whenever the host opens the port,
-so the host never sees stale events from a previous session.
+Connect a button from GP27 to ground. UART1 RX on GP9 accepts optional
+100 kbaud sync. Register 32 reads the pin level.
+Active mode also reports both edges as U8 events.
 """
 
 import asyncio
-from machine import Pin, UART
 
-from usb.device.cdc import CDCInterface
-import usb.device
+from machine import UART, Pin
+from microharp import PT_U8, HarpDevice
+from microharp.usb_cdc import UsbCdcTransport
 
-from microharp import HarpDevice, CdcTransport, PT_U8
+REPL = False  # Set True to keep the USB REPL alongside Harp.
 
-LED_PIN = 19
-INPUT_PIN = 29
+INPUT_PIN = 27
 ADDR_DIGITAL_IN = 32
 
-Pin(20, Pin.OUT, value=0)
-Pin(21, Pin.OUT, value=0)
-cdc = CDCInterface(baudrate=1_000_000, timeout=0, txbuf=2048, rxbuf=512)
-usb.device.get().init(cdc, builtin_driver=True)
 
 device = HarpDevice(
-    transport=CdcTransport(cdc),
-    sync_uart=UART(1, baudrate=100_000, bits=8, parity=None, stop=1, rx=Pin(9), timeout=0),
-    led_pin=Pin(LED_PIN, Pin.OUT),
+    transport=UsbCdcTransport(repl=REPL),
+    sync_uart=UART(1, baudrate=100_000, rx=Pin(9), timeout=0),
+    led_pin=Pin(25, Pin.OUT, value=0),  # Pico 2 onboard status LED
     who_am_i=1234,
-    fw_version=(1, 0),
-    hw_version=(1, 0),
     device_name=b"microharp-cdc",
     serial_number=2,
 )

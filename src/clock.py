@@ -1,26 +1,9 @@
 """Harp synchronization clock.
 
-A Harp master broadcasts a 6-byte sync packet every second:
-
-    0xAA 0xAF [seconds:U32 little-endian]
-
-The first byte's arrival is taken as the second-boundary reference: the
-encoded `seconds` value is the seconds counter as of that moment.
-
-This module provides:
-
-    Clock                : holds discipline state, exposes timestamp queries
-    sync_task(uart, clk) : asyncio task that drains the sync UART and updates
-                           the Clock; pairs with a hard-IRQ that captures the
-                           start-of-byte timestamp.
-
-Portability notes:
-- `machine.UART.irq()` is supported on RP2/RP235x/ESP32 with slightly
-  different flags. We capture the timestamp in a hard IRQ and let the task
-  do all parsing — no asyncio internals are touched from the IRQ.
-- If your port lacks UART IRQ on RX, fall back to a polling sync task
-  (set `use_irq=False` when constructing). Latency is then bounded by the
-  asyncio loop period (~1 ms) rather than IRQ latency (~tens of us).
+Use a dedicated sync UART carrying AA AF and a little-endian U32 seconds
+counter once per second. The decoder currently assumes the header is valid.
+sync_task tries an RX-idle IRQ first, then a stream reader or polling.
+See doc/ARCHITECTURE.md for timing compensation and free-running ticks.
 """
 
 import micropython
@@ -99,15 +82,9 @@ def _decode_sync_seconds(buf):
     return buf[2] | (buf[3] << 8) | (buf[4] << 16) | (buf[5] << 24)
 
 
-# Per the Harp Sync Clock spec, the *last* byte of the 6-byte packet is
-# transmitted exactly 672 µs before the next whole-second boundary at
-# 100 kbaud.  We approximate the start-of-first-byte reference point by
-# subtracting the packet's own duration from that — at 100 kbaud, 6 bytes
-# × 10 bits = 600 µs.  So the first byte starts ~ (672 + 600) µs before
-# the next-second boundary, i.e. ~272 µs after the *previous* second.
-# When polling, our t_first observation lands somewhere in that window.
-# Constant offset shifts the epoch back so that secs[N] aligns with the
-# physical second boundary the master broadcasted.
+# apply_sync subtracts this fixed offset and the supplied latency from
+# the first-byte time. The RX-idle handler accounts for packet duration
+# separately before handing the estimate to the task.
 SYNC_OFFSET_US = const(672)
 
 # Readers re-anchor the clock themselves only once the anchor is this
@@ -140,7 +117,7 @@ class TickBroadcaster:
 class Clock:
     """Holds sync state and provides timestamp queries.
 
-    All public methods are non-blocking and allocation-free in steady state.
+    Timestamp queries return a (seconds, ticks) tuple.
 
     Threading:
         Writers — `apply_sync()`, `set_seconds()`, `maintain()` — must all
@@ -209,7 +186,7 @@ class Clock:
 
     def now_into(self, out: bytearray, offset: int = 0):
         """Write 6 bytes (U32 seconds LE, U16 ticks LE) into `out[offset:]`.
-        `out` must have at least `offset + 6` bytes.  No allocation."""
+        `out` must have at least `offset + 6` bytes."""
         secs, ticks = self._compute()
         struct.pack_into("<IH", out, offset, secs & 0xFFFFFFFF, ticks & 0xFFFF)
 
@@ -274,7 +251,8 @@ class Clock:
         """Hard-IRQ-safe.  Stamp first-byte arrival time and bump the seq.
 
         The handler does *only* this: no UART reads, no parsing, no
-        ThreadSafeFlag.set() (the sync_task polls the seq counter).
+        ThreadSafeFlag.set(). The built-in sync task uses its own RX-idle
+        callback to record the time and signal the waiting task.
 
         The seq mask is 0xFFFF (16 bits) — large enough that the consumer
         will never confuse old vs. new in practice, and small enough that
@@ -295,8 +273,8 @@ class Clock:
     def apply_sync(self, t_first_byte_us: int, encoded_seconds: int, *, latency_us: int = 0):
         """Discipline the clock to a freshly-arrived sync packet.
 
-        `t_first_byte_us` was captured by the IRQ at first-byte arrival
-        (or by the polling fallback at task wake).  Pass an additional
+        `t_first_byte_us` estimates first-byte arrival from the RX-idle
+        IRQ or the task wake time.  Pass an additional
         `latency_us` to shift the epoch backward by a known constant
         offset — useful when measurements show e.g. ~100 µs of consistent
         delay between physical byte arrival and IRQ entry.
@@ -352,19 +330,10 @@ _SYNC_PACKET_US = const(600)
 async def sync_task(uart, clock: Clock, *, baudrate: int = 100_000):
     """Drain a UART carrying Harp sync packets and update `clock`.
 
-    Two paths:
-
-    * **IRQ-driven** (RP2 and any port exposing `UART.IRQ_RXIDLE`).
-      A hard IRQ fires once per packet at end-of-burst.  The handler
-      back-dates `_ticks_us()` by the packet duration to recover the
-      first-byte arrival time and stores it in `clock._irq_buf`.  Jitter
-      is bounded by IRQ entry latency (single-digit µs on RP2040), well
-      below the 32 µs Harp tick.
-
-    * **Polling fallback.**  `t_first` is captured at the moment the
-      task observes `uart.any()`.  Wake jitter ≈ asyncio loop period
-      (~1 ms = ~31 ticks).  Manifests as a constant clock offset on the
-      master timeline; host-side calibration absorbs it.
+    The RX-idle IRQ estimates first-byte time by subtracting the packet
+    duration from the end of a burst. Without this IRQ, a stream reader
+    or polling loop captures time when the task observes the data.
+    Scheduling delays affect the fallback timestamp.
 
     `baudrate` is used only to compute the back-dated offset for the IRQ
     path, in case you run the sync line at a non-standard rate.

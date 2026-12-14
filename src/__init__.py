@@ -1,55 +1,14 @@
-"""Harp protocol implementation for MicroPython (asyncio-based).
+"""Harp devices for MicroPython asyncio.
 
-Install
--------
-    mpremote mip install github:SainsburyWellcomeCentre/micropython-microharp
-        # Pulls usb-device-cdc as a transitive dependency.
+Install the checkout with 'mpremote connect COM8 mip install package.json'.
+See README.md for installation paths, wiring and startup. In the Raspberry Pi
+Pico 2 USB example, the button uses GP27 and
+the optional 100 kbaud sync input uses UART1 RX on GP9.
 
-Layout
-------
-    microharp/clock.py       Clock + sync_task (UART RX of sync packets)
-    microharp/framing.py     Encode / decode of the 8-bit binary protocol
-    microharp/transport.py   Cdc / Uart / Stream transports + slab pool
-    microharp/registers.py   RegisterEntry, RegisterBank, common registers 0..19
-    microharp/nvm.py         File-backed non-volatile register storage
-    microharp/dispatch.py    Dispatcher routing parsed frames -> register handlers
-    microharp/events.py      Event source helper (timestamp at IRQ, encode in task)
-    microharp/heartbeat.py   1 Hz heartbeat EVENT task
-    microharp/led.py         Status LED task, clock-synchronized when locked
-    microharp/device.py      HarpDevice top-level orchestrator
-
-Wiring (defaults assumed by example/example_secondary_cdc.py)
-------------------------------------------------------------
-    Sync UART : RX-only, 100 000 baud, 8N1.  RP2040 default = UART(1) RX=GP5.
-    USB CDC   : Secondary CDC interface via usb.device.cdc.CDCInterface().
-                REPL stays on /dev/ttyACM0; Harp runs on /dev/ttyACM1.
-    LED       : GP25 onboard (Pico).
-    Input pin : GP14 with internal pull-up, IRQ on both edges.
-
-Port-specific notes
--------------------
-    * RP2040 / RP2350 : machine.UART supports IRQ_RX (and IRQ_RXIDLE on
-      newer firmware).  Hard IRQs are supported and `time.ticks_us()` is
-      callable from a hard IRQ.
-    * ESP32 / ESP32-S3 : UART IRQ semantics differ; `sync_task` falls back
-      to a polling loop automatically if `uart.irq()` raises.  Hard IRQs
-      have stricter restrictions on ESP32 (no allocation), so EventSource
-      uses a soft IRQ via asyncio.ThreadSafeFlag -- already compatible.
-    * Ports without USB CDC : use UartTransport (see
-      example/example_uart.py).
-
-Running on the device
----------------------
-    After `mip install`, copy one of example/example_*.py to :main.py and
-    reboot.  Or, for an offline install:
-        mpremote cp -r microharp/ :
-        mpremote cp example/example_secondary_cdc.py :main.py
-
-Running the unit tests on a desktop
------------------------------------
-    python -B test/test.py
-        # Tests stub `micropython.const`, time.ticks_*, and ThreadSafeFlag
-        # so the package imports cleanly under CPython.
+Import the dedicated RP2 transport from microharp.usb_cdc. Set
+repl=True on UsbCdcTransport to keep the USB REPL. The package
+exports stream transports, device helpers and low-level protocol tools.
+Run 'python -B test/test.py' on the host for the CPython checks.
 """
 
 from .framing import (

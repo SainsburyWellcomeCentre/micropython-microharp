@@ -1,27 +1,11 @@
-"""Dispatcher: routes incoming Harp messages to register handlers.
+"""Dispatch decoded Harp requests to registers and queue replies.
 
-Pulls (slab_idx) from `rx_queue`, parses the header, runs the appropriate
-register handler, builds the reply into a fresh slab, and pushes it onto
-`tx_queue`.
-
-Reply rules (Device.md §Request-Reply):
-  * READ  request  → READ  reply with current register payload (+ timestamp).
-  * WRITE request  → WRITE reply echoing the written payload (or ERROR).
-  * Unknown / mismatched-length / wrong-direction → READ_ERROR / WRITE_ERROR.
-  * If `OperationControl.MUTE_RPL` is set, the device sends NO reply
-    messages of any kind (READ, WRITE, EVENT-from-handler, errors).
-  * If a WRITE to OperationControl sets the DUMP bit, after sending the
-    WRITE reply the device emits one READ reply per register, then
-    auto-clears DUMP.
-
-Timestamping:
-    READ reply  : timestamp captured before `on_read` runs — the spec
-                  requires the time at which the request was processed
-                  (i.e. received and dispatched).
-    WRITE reply : timestamp re-captured *after* `on_write` completes —
-                  the reply must carry the time at which the write
-                  operation finished, not when the request arrived.
-    ERROR reply : timestamp from request-arrival time (pre-handler).
+READ and successful WRITE replies carry current register storage.
+Handlers run before sampling the reply timestamp. Validation failures
+and handler rejections produce error replies unless muted. Mute is
+checked after writes and suppresses replies independently of events.
+An unmuted DUMP queues its WRITE reply, clears the trigger bit and
+then sends a READ reply for each readable register.
 """
 
 from .framing import (
@@ -29,7 +13,7 @@ from .framing import (
     MSG_WRITE,
     MSG_FLAG_ERROR,
     encode_into,
-    parse_header,
+    PT_HAS_TIMESTAMP,
 )
 from .registers import (
     READ_ONLY,
@@ -136,6 +120,7 @@ class Dispatcher:
         slabs_buf = slabs.buf
         slabs_length = slabs.length
         slabs_release = slabs.release
+        task_done = self.rx_q.task_done
         handle_one = self._handle_one
 
         while True:
@@ -148,12 +133,18 @@ class Dispatcher:
                 self.errors = (self.errors + 1) & 0xFFFFFFFF
             finally:
                 slabs_release(slab_idx)
+                task_done()
 
     async def _handle_one(self, slab: bytearray, length: int):
-        mv = memoryview(slab)[:length]
-        msg_type, address, port, pt, has_ts, _, _, po, pl = parse_header(mv)
+        # The decoder validated the frame. Host timestamps are ignored, so
+        # skip unpacking them and only make a payload view for valid writes.
+        address = slab[2]
+        port = slab[3]
+        po = 11 if slab[4] & PT_HAS_TIMESTAMP else 5
+        if length <= po:
+            return
         # Strip error-bit if a host echo'd one back.
-        op = msg_type & 0x07
+        op = slab[0] & 0x07
 
         reg = self.bank.get(address)
 
@@ -173,19 +164,14 @@ class Dispatcher:
                 await self._send_reg_reply(MSG_READ, reg, port, secs, ticks)
 
         elif op == MSG_WRITE:
-            payload_mv = mv[po : po + pl]
             # Validate — no handler runs on a bad request.
-            if reg is None or not (reg.access & WRITE_ONLY):
-                secs, ticks = self.clock.now()
-                if not self._replies_muted():
-                    await self._send_error(op, address, port, secs, ticks)
-                return
-            if len(payload_mv) != len(reg.storage):
+            if reg is None or not (reg.access & WRITE_ONLY) or length - po - 1 != len(reg.storage):
                 secs, ticks = self.clock.now()
                 if not self._replies_muted():
                     await self._send_error(op, address, port, secs, ticks)
                 return
             # Run the handler immediately — before any reply preparation.
+            payload_mv = memoryview(slab)[po : length - 1]
             err = None
             if reg.on_write is not None:
                 err = await reg.on_write(reg, payload_mv)
