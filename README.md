@@ -14,7 +14,7 @@ Use the [Pico 2 MicroPython firmware](https://micropython.org/download/RPI_PICO2
 
 The USB examples use MicroPython with `asyncio`, Viper and `machine.USBDevice`.
 The UART examples need no runtime USB interface.
-The [reference measurements](doc/TESTING.md) used MicroPython 1.29.0.
+The [reference measurements](docs/TESTING.md) used MicroPython 1.29.0.
 The USB examples set `REPL = False` at the top. This gives Harp the only
 USB serial port while the application runs. Set `REPL = True` before
 starting the app to keep a separate USB REPL for debugging and `mpremote`.
@@ -129,11 +129,11 @@ and [Pico 2 board definitions](https://github.com/raspberrypi/pico-sdk/blob/mast
 
 ## Documentation
 
-- [API reference](doc/API.md) covers registers, data types, storage and the clock.
-- [Transports](doc/TRANSPORTS.md) covers dedicated and buffered CDC, UART and custom streams.
-- [Tasks and events](doc/TASKS.md) covers interrupts, event packing, guards and timeouts.
-- [Architecture](doc/ARCHITECTURE.md) explains the three request paths and dual-core rules.
-- [Testing](doc/TESTING.md) separates library timing from host round trips.
+- [API reference](docs/API.md) covers registers, data types, storage and the clock.
+- [Transports](docs/TRANSPORTS.md) covers dedicated and buffered CDC, UART and custom streams.
+- [Tasks and events](docs/TASKS.md) covers interrupts, event packing, guards and timeouts.
+- [Architecture](docs/ARCHITECTURE.md) explains the three request paths and dual-core rules.
+- [Testing](docs/TESTING.md) separates library timing from host round trips.
 
 Run `python -B test/test.py` for the host suite or `python -B test/test.py -k events -v`
 for event tests. The [RP2 scripts](test/board/) run separately through COM8.

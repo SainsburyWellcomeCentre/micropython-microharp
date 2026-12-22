@@ -860,7 +860,7 @@ class HarpDevice:
         events reach core 1 through the IRQ ring. See the complete
         setup in example/example_dual_core.py.
 
-        Rules for code on core 0 (see doc/ARCHITECTURE.md, Dual-core):
+        Rules for code on core 0 (see docs/ARCHITECTURE.md, Dual-core):
           * Run it inside a function, and create no new module globals
             once core 1 is running: without a GIL, inserting a global can
             resize the module dict while core 1 looks up a name in it

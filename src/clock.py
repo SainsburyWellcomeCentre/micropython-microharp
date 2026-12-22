@@ -3,7 +3,7 @@
 Use a dedicated sync UART carrying AA AF and a little-endian U32 seconds
 counter once per second. The decoder currently assumes the header is valid.
 sync_task tries an RX-idle IRQ first, then a stream reader or polling.
-See doc/ARCHITECTURE.md for timing compensation and free-running ticks.
+See docs/ARCHITECTURE.md for timing compensation and free-running ticks.
 """
 
 import micropython

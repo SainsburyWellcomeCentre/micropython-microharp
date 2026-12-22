@@ -7,7 +7,7 @@ and an analog signal to GP26. The USB REPL remains on core 0.
 Register 32 reads the pin and reports both edges in Active mode. U16
 register 33 holds the latest sample and posts events on threshold crossings.
 Register 34 is the writable U16 threshold, initially 30000. Only core 0
-posts samples. See doc/ARCHITECTURE.md for the cross-core access rules.
+posts samples. See docs/ARCHITECTURE.md for the cross-core access rules.
 """
 
 import time
