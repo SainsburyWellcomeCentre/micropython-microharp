@@ -7,8 +7,9 @@ dedicated Harp CDC on RP2 see microharp.usb_cdc.
 The queued path passes indices into a pool of preallocated bytearrays.
 """
 
-from micropython import const
 import asyncio
+
+from micropython import const
 
 from .framing import FrameDecoder
 from .queue import Queue
@@ -30,7 +31,7 @@ class SlabPool:
     `lease()` blocks (asynchronously) when exhausted.
     """
 
-    __slots__ = ("_slabs", "_lengths", "_free", "_avail")
+    __slots__ = ("_avail", "_free", "_lengths", "_slabs")
 
     def __init__(self, count: int = DEFAULT_SLAB_COUNT, size: int = DEFAULT_SLAB_SIZE):
         self._slabs = [bytearray(size) for _ in range(count)]
@@ -95,7 +96,7 @@ class StreamTransport:
     whose wrapper construction raises TypeError or AttributeError.
     """
 
-    __slots__ = ("_s", "_reader", "_writer")
+    __slots__ = ("_reader", "_s", "_writer")
 
     def __init__(self, stream):
         self._s = stream
@@ -108,7 +109,7 @@ class StreamTransport:
 
     async def read_some(self, buf: bytearray | memoryview):
         if self._reader is not None:
-            return await self._reader.readinto(buf)
+            return await self._reader.readinto(buf)  # type: ignore[attr-defined]
         s = self._s
         while True:
             n = s.readinto(buf)
@@ -139,7 +140,6 @@ class UartTransport(StreamTransport):
     """Harp over a `machine.UART` — set baud high enough for your traffic
     (921600+ recommended).  Use `UART(..., timeout=0)` for non-blocking RX."""
 
-    pass
 
 
 class CdcTransport(StreamTransport):
@@ -157,7 +157,6 @@ class CdcTransport(StreamTransport):
     Set REPL = True before init to retain a separate USB REPL.
     """
 
-    pass
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +165,12 @@ class CdcTransport(StreamTransport):
 
 
 async def usb_rx_task(
-    transport: StreamTransport, decoder: FrameDecoder, rx_queue: Queue, slab_pool: SlabPool, *, chunk: int = 64
+    transport: StreamTransport,
+    decoder: FrameDecoder,
+    rx_queue: Queue,
+    slab_pool: SlabPool,
+    *,
+    chunk: int = 64,
 ):
     """Read raw bytes from `transport`, feed `decoder`, enqueue completed
     frames as slab indices onto `rx_queue`.
@@ -203,7 +207,11 @@ async def usb_rx_task(
 
 
 async def usb_tx_task(
-    transport: StreamTransport, tx_queue: Queue, slab_pool: SlabPool, *, hi_queue: Queue | None = None
+    transport: StreamTransport,
+    tx_queue: Queue,
+    slab_pool: SlabPool,
+    *,
+    hi_queue: Queue | None = None,
 ):
     """Drain `tx_queue` (and optional `hi_queue`) and write to the transport.
 

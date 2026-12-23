@@ -27,16 +27,26 @@ Checks:
      churning the GC.
 """
 
-import asyncio
-import gc
-import time
 import _thread
+import asyncio
+import time
+
 import micropython
 from machine import Pin, mem32
-
-from microharp import HarpDevice, PT_U8, PT_U16
-from microharp.framing import encode_into, FrameDecoder, parse_header, MSG_READ, MSG_WRITE, MSG_EVENT
-from microharp.registers import R_WHO_AM_I, R_OPERATION_CONTROL, OP_OP_MODE_MASK, OP_OP_MODE_ACTIVE
+from microharp import PT_U8, PT_U16, HarpDevice
+from microharp.framing import (
+    MSG_READ,
+    MSG_WRITE,
+    FrameDecoder,
+    encode_into,
+    parse_header,
+)
+from microharp.registers import (
+    OP_OP_MODE_ACTIVE,
+    OP_OP_MODE_MASK,
+    R_OPERATION_CONTROL,
+    R_WHO_AM_I,
+)
 
 TEST_PIN = 14  # any GPIO not used by the board; only its pulls are switched
 PROBE_PIN = 15  # second unused GPIO for the core-1 IRQ probe (must differ)
@@ -243,8 +253,7 @@ def rtt_us(k=50, churn=False, nap_us=0):
             if nap_us:
                 time.sleep_us(nap_us)  # application-like: core 0 not spinning
             if time.ticks_diff(time.ticks_us(), t) > 1_000_000:
-                print("  no reply in 1 s: inbox %d, outbox %d, core1_error %r, dispatcher errors %d"
-                      % (len(tp.inbox), len(tp.outbox), device.core1_error, device.dispatcher.errors))
+                print(f"  no reply in 1 s: inbox {len(tp.inbox)}, outbox {len(tp.outbox)}, core1_error {device.core1_error!r}, dispatcher errors {device.dispatcher.errors}")
                 return -1, -1
         dt = time.ticks_diff(time.ticks_us(), t)
         tot += dt
@@ -291,14 +300,16 @@ def main():
         post(i)
         x = 0
         for _ in range(300):  # busy work between posts
-            x += 1
+            x += 1  # noqa: SIM113
         if i % 10 == 0:
             _junk = [bytearray(64) for _ in range(20)]  # GC pressure
     got = [f for f in replies(1000, want=N + 5) if f[1] == A_POST]
     vals = [f[2][0] for f in got]
-    check(vals == list(range(N)), "posted events arrive complete and in order (%d/%d)" % (len(vals), N))
+    check(vals == list(range(N)), f"posted events arrive complete and in order ({len(vals)}/{N})")
     stamps = [f[3] * 31250 + f[4] for f in got]
-    check(all(b >= a for a, b in zip(stamps, stamps[1:])), "posted event timestamps never go backwards")
+    # MicroPython has no itertools.pairwise().
+    ordered = all(b >= a for a, b in zip(stamps, stamps[1:]))
+    check(ordered, "posted event timestamps never go backwards")
 
     # ---- 4. write_reg / read_reg ------------------------------------------------------
     device.write_reg(A_SETPOINT, 0xBEEF)
@@ -335,7 +346,7 @@ def main():
         if time.ticks_diff(e, E0) != (s - S0) * 1_000_000:
             raw_torn += 1
             if raw_torn <= 3:
-                print("  torn sample: s-S0=%d  e-E0=%d us" % (s - S0, time.ticks_diff(e, E0)))
+                print(f"  torn sample: s-S0={s - S0}  e-E0={time.ticks_diff(e, E0)} us")
         secs, ticks = device.timestamp_now()
         tot = secs * 31250 + ticks
         if tot < prev:
@@ -343,21 +354,21 @@ def main():
         prev = tot
         n += 1
     hammer[0] = 0
-    print("  %d reads: %d torn raw (seconds, epoch) pairs" % (n, raw_torn))
-    check(back == 0, "timestamp_now() on core 0 never goes backwards under re-anchoring (%d)" % back)
+    print(f"  {n} reads: {raw_torn} torn raw (seconds, epoch) pairs")
+    check(back == 0, f"timestamp_now() on core 0 never goes backwards under re-anchoring ({back})")
 
     # ---- 7. reply latency --------------------------------------------------------------
     replies(100, want=99)
     m, w = rtt_us()
-    print("  RTT core0 busy-poll : mean %d us, worst %d us" % (m, w))
+    print(f"  RTT core0 busy-poll : mean {m} us, worst {w} us")
     m, w = rtt_us(nap_us=200)
-    print("  RTT core0 napping   : mean %d us, worst %d us" % (m, w))
+    print(f"  RTT core0 napping   : mean {m} us, worst {w} us")
     m, w = rtt_us(churn=True)
-    print("  RTT with GC churn   : mean %d us, worst %d us" % (m, w))
+    print(f"  RTT with GC churn   : mean {m} us, worst {w} us")
 
-    check(device.core1_error is None, "core 1 loop still alive (%r)" % (device.core1_error,))
+    check(device.core1_error is None, f"core 1 loop still alive ({device.core1_error!r})")
     print()
-    print("Summary: %d pass, %d fail" % (passed, failed))
+    print(f"Summary: {passed} pass, {failed} fail")
 
 
 main()

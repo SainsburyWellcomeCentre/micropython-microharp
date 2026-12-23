@@ -5,7 +5,7 @@ Uses the real clock and register table without activating USB or touching GPIO.
 
 import struct
 
-from microharp import HarpDevice, PT_U8, PT_U16
+from microharp import PT_U8, PT_U16, HarpDevice
 from microharp.fast import FastRequests
 from microharp.framing import encode_into, parse_header
 

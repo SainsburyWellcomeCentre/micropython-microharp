@@ -6,12 +6,13 @@ sync_task tries an RX-idle IRQ first, then a stream reader or polling.
 See docs/ARCHITECTURE.md for timing compensation and free-running ticks.
 """
 
-import micropython
-from micropython import const
 import asyncio
+import struct
 import sys
 import time
-import struct
+
+import micropython
+from micropython import const
 
 if "ptr32" not in globals():
     # Fallback for static analysis and non-viper contexts.
@@ -135,21 +136,21 @@ class Clock:
     """
 
     __slots__ = (
-        "_seconds",  # seconds value at _epoch_us
         "_epoch_us",  # ticks_us() at the start of `_seconds`
+        # Hard-IRQ scratch: array.array('I', [t_first_byte_us, packet_seq])
+        "_irq_buf",
+        "_last_sync_us",
+        "_seconds",  # seconds value at _epoch_us
         "_seq",  # array.array('I', [n]) — seqlock counter, odd = write in progress
         "_synced",
-        "_last_sync_us",
-        "_unsync_timeout_us",
-        "tick",  # TickBroadcaster fired on second rollover
-        "synced_event",  # set/cleared as sync gained/lost
-        # Hard-IRQ scratch + wake:
-        "_irq_buf",  # array.array('I', [t_first_byte_us, packet_seq])
-        "sync_flag",  # ThreadSafeFlag set by sync IRQ (wakes sync_task)
         # Per-tick timestamp snapshot (for heartbeat / LED / any periodic
         # consumer that needs the second-boundary timestamp without
         # picking up asyncio wake jitter).  See apply_sync / second_ticker.
         "_tick_secs",  # array.array('I', [secs])  — captured at tick-fire time
+        "_unsync_timeout_us",
+        "sync_flag",  # ThreadSafeFlag set by sync IRQ (wakes sync_task)
+        "synced_event",  # set/cleared as sync gained/lost
+        "tick",  # TickBroadcaster fired on second rollover
     )
 
     def __init__(self, unsync_timeout_ms: int = 1500):
@@ -215,8 +216,7 @@ class Clock:
                 break
             tries += 1
         delta_us = time.ticks_diff(t_us, epoch)
-        if delta_us < 0:
-            delta_us = 0
+        delta_us = max(delta_us, 0)
         if delta_us >= 1_000_000:
             if delta_us >= _RENORM_US:
                 # Nobody is calling maintain() (bare Clock, no
@@ -243,7 +243,9 @@ class Clock:
         delta_us = time.ticks_diff(_ticks_us(), self._epoch_us)
         if delta_us >= 1_000_000:
             extra = delta_us // 1_000_000
-            self._store(self._seconds + extra, time.ticks_add(self._epoch_us, extra * 1_000_000))
+            self._store(
+                self._seconds + extra, time.ticks_add(self._epoch_us, extra * 1_000_000)
+            )
 
     # -- IRQ-side hook -------------------------------------------------------
 
@@ -270,7 +272,9 @@ class Clock:
 
     # -- Sync-task side ------------------------------------------------------
 
-    def apply_sync(self, t_first_byte_us: int, encoded_seconds: int, *, latency_us: int = 0):
+    def apply_sync(
+        self, t_first_byte_us: int, encoded_seconds: int, *, latency_us: int = 0
+    ):
         """Discipline the clock to a freshly-arrived sync packet.
 
         `t_first_byte_us` estimates first-byte arrival from the RX-idle
@@ -279,7 +283,10 @@ class Clock:
         offset — useful when measurements show e.g. ~100 µs of consistent
         delay between physical byte arrival and IRQ entry.
         """
-        self._store(encoded_seconds, time.ticks_add(t_first_byte_us, -(SYNC_OFFSET_US + latency_us)))
+        self._store(
+            encoded_seconds,
+            time.ticks_add(t_first_byte_us, -(SYNC_OFFSET_US + latency_us)),
+        )
         self._last_sync_us = _ticks_us()
         if not self._synced:
             self._synced = True
@@ -349,7 +356,6 @@ async def sync_task(uart, clock: Clock, *, baudrate: int = 100_000):
     irq_installed = False
     if hasattr(uart, "IRQ_RXIDLE"):
         try:
-
             # Pre-bind every callable used in the IRQ body so the handler
             # body performs no attribute lookups — protects against
             # bound-method allocation on MicroPython builds without the
@@ -379,7 +385,7 @@ async def sync_task(uart, clock: Clock, *, baudrate: int = 100_000):
         try:
             sreader = asyncio.StreamReader(uart)  # type: ignore[attr-defined]  # missing from MicroPico stubs
             if hasattr(sreader, "readinto"):
-                sreader_readinto = sreader.readinto
+                sreader_readinto = sreader.readinto  # type: ignore[attr-defined]
             else:
                 sreader = None
         except (TypeError, AttributeError):

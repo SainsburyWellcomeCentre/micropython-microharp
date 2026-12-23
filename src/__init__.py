@@ -11,35 +11,81 @@ exports stream transports, device helpers and low-level protocol tools.
 Run 'python -B test/test.py' on the host for the CPython checks.
 """
 
+from .clock import Clock
+from .device import HarpDevice
+from .dispatch import Dispatcher
+from .events import EventSource, emit_event_from_irq
 from .framing import (
-    MSG_READ,
-    MSG_WRITE,
     MSG_EVENT,
     MSG_FLAG_ERROR,
-    PT_U8,
-    PT_S8,
-    PT_U16,
-    PT_S16,
-    PT_U32,
-    PT_S32,
-    PT_U64,
-    PT_S64,
+    MSG_READ,
+    MSG_WRITE,
     PT_FLOAT,
     PT_HAS_TIMESTAMP,
+    PT_S8,
+    PT_S16,
+    PT_S32,
+    PT_S64,
+    PT_U8,
+    PT_U16,
+    PT_U32,
+    PT_U64,
 )
-from .clock import Clock
-from .registers import RegisterEntry, RegisterBank, READ_ONLY, WRITE_ONLY, READ_WRITE, EVENT, NONVOLATILE
+from .heartbeat import heartbeat_task
+from .led import led_task
 from .nvm import Nvm
+from .registers import (
+    EVENT,
+    NONVOLATILE,
+    READ_ONLY,
+    READ_WRITE,
+    WRITE_ONLY,
+    RegisterBank,
+    RegisterEntry,
+)
 from .transport import (
     CdcTransport,
-    UartTransport,
-    StreamTransport,
     SlabPool,
+    StreamTransport,
+    UartTransport,
     usb_rx_task,
     usb_tx_task,
 )
-from .dispatch import Dispatcher
-from .led import led_task
-from .heartbeat import heartbeat_task
-from .events import emit_event_from_irq, EventSource
-from .device import HarpDevice
+
+__all__ = [
+    "EVENT",
+    "MSG_EVENT",
+    "MSG_FLAG_ERROR",
+    "MSG_READ",
+    "MSG_WRITE",
+    "NONVOLATILE",
+    "PT_FLOAT",
+    "PT_HAS_TIMESTAMP",
+    "PT_S8",
+    "PT_S16",
+    "PT_S32",
+    "PT_S64",
+    "PT_U8",
+    "PT_U16",
+    "PT_U32",
+    "PT_U64",
+    "READ_ONLY",
+    "READ_WRITE",
+    "WRITE_ONLY",
+    "CdcTransport",
+    "Clock",
+    "Dispatcher",
+    "EventSource",
+    "HarpDevice",
+    "Nvm",
+    "RegisterBank",
+    "RegisterEntry",
+    "SlabPool",
+    "StreamTransport",
+    "UartTransport",
+    "emit_event_from_irq",
+    "heartbeat_task",
+    "led_task",
+    "usb_rx_task",
+    "usb_tx_task",
+]

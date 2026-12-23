@@ -7,9 +7,9 @@ on GP9 accepts optional 100 kbaud clock sync.
 
 import asyncio
 import time
-from machine import ADC, Pin, UART
 
-from microharp import HarpDevice, PT_U16
+from machine import ADC, UART, Pin
+from microharp import PT_U16, HarpDevice
 from microharp.usb_cdc import UsbCdcTransport
 
 REPL = False  # Set True to keep the USB REPL alongside Harp.

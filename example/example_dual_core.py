@@ -11,9 +11,9 @@ posts samples. See docs/ARCHITECTURE.md for the cross-core access rules.
 """
 
 import time
-from machine import ADC, Pin, UART
 
-from microharp import HarpDevice, UartTransport, PT_U8, PT_U16
+from machine import ADC, UART, Pin
+from microharp import PT_U8, PT_U16, HarpDevice, UartTransport
 
 ADDR_DIGITAL_IN = 32
 ADDR_ANALOG_IN = 33

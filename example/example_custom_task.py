@@ -5,9 +5,9 @@ In Active mode each update also sends an event.
 """
 
 import asyncio
-from machine import Pin, UART
 
-from microharp import HarpDevice, PT_U16
+from machine import UART, Pin
+from microharp import PT_U16, HarpDevice
 from microharp.registers import OP_OP_MODE_ACTIVE, OP_OP_MODE_MASK, R_OPERATION_CONTROL
 from microharp.usb_cdc import UsbCdcTransport
 

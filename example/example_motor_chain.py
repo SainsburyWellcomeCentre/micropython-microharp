@@ -17,9 +17,9 @@ the host receives status changes, run flag transitions and both GP28 edges.
 
 import asyncio
 import time
-from machine import Pin, UART
 
-from microharp import EVENT, READ_WRITE, HarpDevice, PT_U8
+from machine import UART, Pin
+from microharp import EVENT, PT_U8, READ_WRITE, HarpDevice
 from microharp.registers import OP_OP_MODE_ACTIVE, OP_OP_MODE_MASK, R_OPERATION_CONTROL
 from microharp.usb_cdc import UsbCdcTransport
 
@@ -34,7 +34,7 @@ class FakeMotor:
     "done" the moment current position equals target (no extra wait).
     """
 
-    __slots__ = ("_start_ms", "_duration_ms", "_start_pos", "_target", "_fail")
+    __slots__ = ("_duration_ms", "_fail", "_start_ms", "_start_pos", "_target")
 
     def __init__(self):
         self._start_ms = 0

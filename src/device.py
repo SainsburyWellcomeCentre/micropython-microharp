@@ -14,46 +14,43 @@ Minimal RP2 application using a dedicated Harp CDC interface::
 import asyncio
 import time
 
-try:
-    from asyncio import Queue  # type: ignore[attr-defined]  # missing from MicroPico stubs
-except (ImportError, AttributeError):
-    from .queue import Queue  # fallback for bare RP2 / stripped MicroPython builds
+from machine import UART, Pin
 
-from .clock import Clock, sync_task, second_ticker
-from .registers import (
-    R_HARP_VERSION_H,
-    R_HARP_VERSION_L,
-    R_VERSION,
-    RegisterEntry,
-    RegisterBank,
-    READ_ONLY,
-    WRITE_ONLY,
-    READ_WRITE,
-    EVENT,
-    R_DEVICE_NAME,
-    R_OPERATION_CONTROL,
-    OP_OP_MODE_MASK,
-    DEVICE_NAME_LEN,
-    install_common_registers,
-)
-from .nvm import Nvm, apply_boot_state
-from .framing import FrameDecoder
-from .transport import (
-    StreamTransport,
-    SlabPool,
-    usb_rx_task,
-    usb_tx_task,
-    DEFAULT_SLAB_COUNT,
-    DEFAULT_SLAB_SIZE,
-)
+from .clock import Clock, second_ticker, sync_task
 from .dispatch import Dispatcher, dispatch_task
 from .events import EventSource, Mailbox
-from .framing import payload_elem_size
-from .led import led_task
+from .framing import FrameDecoder, payload_elem_size
 from .heartbeat import heartbeat_task
+from .led import led_task
+from .nvm import Nvm, apply_boot_state
+from .queue import Queue as _FallbackQueue
+from .registers import (
+    DEVICE_NAME_LEN,
+    EVENT,
+    OP_OP_MODE_MASK,
+    R_DEVICE_NAME,
+    R_HARP_VERSION_H,
+    R_HARP_VERSION_L,
+    R_OPERATION_CONTROL,
+    R_VERSION,
+    READ_ONLY,
+    READ_WRITE,
+    WRITE_ONLY,
+    RegisterBank,
+    RegisterEntry,
+    install_common_registers,
+)
+from .transport import (
+    DEFAULT_SLAB_COUNT,
+    DEFAULT_SLAB_SIZE,
+    SlabPool,
+    StreamTransport,
+    usb_rx_task,
+    usb_tx_task,
+)
 
-from machine import Pin, UART
-
+# Bare RP2 / stripped MicroPython builds have no asyncio.Queue.
+Queue = getattr(asyncio, "Queue", _FallbackQueue)
 
 # Sentinel used by bind_pin_event(level_state=...) and bind_state_register(mapping=...)
 # to distinguish "this key is absent → no transition" from "this key maps to None →
@@ -70,7 +67,7 @@ def _core_num() -> int:
             from machine import mem32
 
             return mem32[0xD0000000]  # SIO CPUID — same address on RP2040 / RP2350
-    except Exception:
+    except ImportError:
         pass
     return 0
 
@@ -135,7 +132,7 @@ class HarpDevice:
         slab_count: int = DEFAULT_SLAB_COUNT,
         slab_size: int = DEFAULT_SLAB_SIZE,
         rx_q_size: int = 8,
-        tx_q_size: int = 16
+        tx_q_size: int = 16,
     ):
 
         self.clock = Clock()
@@ -175,7 +172,9 @@ class HarpDevice:
             slab_pool=self.slabs,
             nvm=self.nvm,
         )
-        self.dispatcher = Dispatcher(self.bank, self.clock, self.rx_q, self.tx_q, self.slabs)
+        self.dispatcher = Dispatcher(
+            self.bank, self.clock, self.rx_q, self.tx_q, self.slabs
+        )
 
         self._user_tasks = []  # list of coroutines or factories
         self._event_sources = []  # list of EventSource instances
@@ -211,10 +210,18 @@ class HarpDevice:
         access: int = READ_WRITE,
         on_read=None,
         on_write=None,
-        name: str = ""
+        name: str = "",
     ):
         """Create and register a RegisterEntry; return it."""
-        reg = RegisterEntry(address, payload_type, n_elements, access, on_read=on_read, on_write=on_write, name=name)
+        reg = RegisterEntry(
+            address,
+            payload_type,
+            n_elements,
+            access,
+            on_read=on_read,
+            on_write=on_write,
+            name=name,
+        )
         self.bank.add(reg)
         return reg
 
@@ -237,7 +244,9 @@ class HarpDevice:
         reg_h = self.bank.get(R_HARP_VERSION_H)
         reg_l = self.bank.get(R_HARP_VERSION_L)
         reg_v = self.bank.get(R_VERSION)
-        assert reg_h is not None and reg_l is not None and reg_v is not None  # installed by install_common_registers()
+        assert (
+            reg_h is not None and reg_l is not None and reg_v is not None
+        )  # installed by install_common_registers()
         reg_h.storage[0] = version[0]
         reg_l.storage[0] = version[1]
         reg_v.storage[0] = version[0]
@@ -275,7 +284,9 @@ class HarpDevice:
 
         return self.add_register(address, PT_FLOAT, **kw)
 
-    def on_read(self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""):
+    def on_read(
+        self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""
+    ):
         """Decorator: declare an async read handler.
 
         Creates the register if it doesn't exist (READ_ONLY by default);
@@ -291,7 +302,13 @@ class HarpDevice:
             if reg is None:
                 if payload_type is None:
                     raise ValueError("payload_type required for new register")
-                reg = self.add_register(address, payload_type, n_elements=n_elements, access=READ_ONLY, name=name)
+                reg = self.add_register(
+                    address,
+                    payload_type,
+                    n_elements=n_elements,
+                    access=READ_ONLY,
+                    name=name,
+                )
             else:
                 reg.access |= READ_ONLY
             reg.on_read = fn
@@ -299,7 +316,9 @@ class HarpDevice:
 
         return deco
 
-    def on_write(self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""):
+    def on_write(
+        self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""
+    ):
         """Decorator: declare an async write handler.
 
         The handler signature is `async def(reg, payload_mv) -> err_or_None`.
@@ -311,7 +330,13 @@ class HarpDevice:
             if reg is None:
                 if payload_type is None:
                     raise ValueError("payload_type required for new register")
-                reg = self.add_register(address, payload_type, n_elements=n_elements, access=WRITE_ONLY, name=name)
+                reg = self.add_register(
+                    address,
+                    payload_type,
+                    n_elements=n_elements,
+                    access=WRITE_ONLY,
+                    name=name,
+                )
             else:
                 reg.access |= WRITE_ONLY
             reg.on_write = fn
@@ -323,7 +348,15 @@ class HarpDevice:
     # Event source HOFs
     # ------------------------------------------------------------------
 
-    def add_event_source(self, address: int, payload_type: int, *, port: int = 255, ring_size: int = 16, pack=None):
+    def add_event_source(
+        self,
+        address: int,
+        payload_type: int,
+        *,
+        port: int = 255,
+        ring_size: int = 16,
+        pack=None,
+    ):
         """Create + return an EventSource for an application register.
 
         `pack(payload_word, scratch) -> n_bytes` controls how the IRQ's
@@ -331,7 +364,12 @@ class HarpDevice:
         """
         # If no register exists, create one as READ_ONLY|EVENT.
         if self.bank.get(address) is None:
-            self.add_register(address, payload_type, access=READ_ONLY | EVENT, name="event_%d" % address)
+            self.add_register(
+                address,
+                payload_type,
+                access=READ_ONLY | EVENT,
+                name=f"event_{address}",
+            )
 
         # Pass `bank` so the source can self-gate on Active mode (Device.md
         # §Operation Mode: events MUST NOT be sent in Standby).
@@ -349,7 +387,15 @@ class HarpDevice:
         self._event_sources.append(src)
         return src
 
-    def add_periodic_event(self, address: int, payload_type: int, period_ms: int, *, pack=None, port: int = 255):
+    def add_periodic_event(
+        self,
+        address: int,
+        payload_type: int,
+        period_ms: int,
+        *,
+        pack=None,
+        port: int = 255,
+    ):
         """Emit an EVENT for `address` every `period_ms` ms.
 
         Return an EventSource and schedule a drift-corrected task. The
@@ -360,7 +406,9 @@ class HarpDevice:
         """
         src = self.add_event_source(address, payload_type, port=port, pack=pack)
 
-        async def _periodic(_src=src, _bank=self.bank, _addr=address, _period_ms=period_ms):
+        async def _periodic(
+            _src=src, _bank=self.bank, _addr=address, _period_ms=period_ms
+        ):
             # Drift-corrected: aim for an absolute deadline that advances
             # by exactly `_period_ms` each iteration, regardless of how
             # long the work took.
@@ -396,7 +444,7 @@ class HarpDevice:
         task=None,
         active_level: int = 0,
         sequence=None,
-        level_state=None
+        level_state=None,
     ):
         """Wire a `machine.Pin` to a Harp register: read + event in one call.
 
@@ -465,7 +513,9 @@ class HarpDevice:
         # pin.irq() made on core 1 routes the pin to core 1 — where it then
         # never fires (verified on MicroPython 1.29 / RP2350).  Fail loudly.
         if _core_num() != 0:
-            raise RuntimeError("bind_pin_event: call on core 0 (rp2 GPIO IRQs set up on core 1 never fire)")
+            raise RuntimeError(
+                "bind_pin_event: call on core 0 (rp2 GPIO IRQs set up on core 1 never fire)"
+            )
 
         if payload_type is None:
             payload_type = PT_U8
@@ -484,7 +534,7 @@ class HarpDevice:
             try:
                 if reg is not None:
                     reg.storage[0] = pin.value()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — best effort on any pin-like object
                 pass
 
             # Install on_read.  Caller's explicit on_read wins; otherwise, if
@@ -539,7 +589,9 @@ class HarpDevice:
             _state = [None]  # 1-cell mutable holder for the live Task
             _create_task = asyncio.create_task
 
-            def _sequence_cb(level, _f=_factory, _a=_active, _st=_state, _ct=_create_task):
+            def _sequence_cb(
+                level, _f=_factory, _a=_active, _st=_state, _ct=_create_task
+            ):
                 cur = _st[0]
                 if level == _a:
                     if cur is None or cur.done():
@@ -590,7 +642,9 @@ class HarpDevice:
                 _irq_handler = _irq_emit_cb
             else:
 
-                def _irq_emit_cb_task(p, _e=_emit, _v=_pin_value, _h1=on_irq, _h2=_task_hook):
+                def _irq_emit_cb_task(
+                    p, _e=_emit, _v=_pin_value, _h1=on_irq, _h2=_task_hook
+                ):
                     v = _v()
                     _e(v)
                     _h1(v)
@@ -653,7 +707,7 @@ class HarpDevice:
 
         reg = self.bank.get(address)
         if reg is None:
-            raise ValueError("no register at %d" % address)
+            raise ValueError(f"no register at {address}")
         pt = payload_type if payload_type is not None else reg.payload_type
 
         if isinstance(payload, (bytes, bytearray, memoryview)):
@@ -680,7 +734,9 @@ class HarpDevice:
         self.slabs.set_length(idx, n)
         await self.tx_q.put(idx)
 
-    def bind_event_register(self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""):
+    def bind_event_register(
+        self, address: int, payload_type: int, *, n_elements: int = 1, name: str = ""
+    ):
         """Create a `READ_ONLY | EVENT` register and return an
         `async emit(value)` closure.
 
@@ -701,7 +757,9 @@ class HarpDevice:
 
         return _emit
 
-    def bind_state_register(self, address: int, payload_type: int, sequence, mapping, *, name: str = ""):
+    def bind_state_register(
+        self, address: int, payload_type: int, sequence, mapping, *, name: str = ""
+    ):
         """Create a `READ_WRITE` register whose written byte drives a
         `TaskSequence`.
 
@@ -744,7 +802,9 @@ class HarpDevice:
         """
         from .events import TaskSequence
 
-        return TaskSequence(states, guards=guards, on_timeout=on_timeout, mailbox=self.mailbox)
+        return TaskSequence(
+            states, guards=guards, on_timeout=on_timeout, mailbox=self.mailbox
+        )
 
     def timestamp_now(self):
         """`(seconds, ticks)` pair — current Harp time.  Allocates a tuple."""
@@ -777,7 +837,15 @@ class HarpDevice:
     # Dual-core (RP2): framework on core 1, application on core 0
     # ------------------------------------------------------------------
 
-    def add_posted_event(self, address: int, payload_type: int, *, name: str = "", pack=None, ring_size: int = 16):
+    def add_posted_event(
+        self,
+        address: int,
+        payload_type: int,
+        *,
+        name: str = "",
+        pack=None,
+        ring_size: int = 16,
+    ):
         """Create a `READ_ONLY | EVENT` register and return a synchronous
         `post(value)` function that is safe to call from the *other core*
         (and from hard IRQs).
@@ -798,15 +866,21 @@ class HarpDevice:
         if pack is None:
             size = payload_elem_size(payload_type)
             if size > 4 or (payload_type & 0x40):
-                raise ValueError("add_posted_event: integer types up to 32 bits only (pass pack=)")
+                raise ValueError(
+                    "add_posted_event: integer types up to 32 bits only (pass pack=)"
+                )
 
-            def pack(word, scratch, _n=size):
+            def _pack_le(word, scratch, _n=size):
                 for i in range(_n):
                     scratch[i] = (word >> (8 * i)) & 0xFF
                 return _n
 
+            pack = _pack_le
+
         existing = self.bank.get(address)
-        src = self.add_event_source(address, payload_type, pack=pack, ring_size=ring_size)
+        src = self.add_event_source(
+            address, payload_type, pack=pack, ring_size=ring_size
+        )
         reg = self.bank.get(address)
         if existing is None and name and reg is not None:
             reg.name = name
@@ -817,7 +891,7 @@ class HarpDevice:
         on the other core (takes `reg_lock` when running dual-core)."""
         reg = self.bank.get(address)
         if reg is None:
-            raise ValueError("no register at %d" % address)
+            raise ValueError(f"no register at {address}")
         lock = self.reg_lock
         if lock is not None:
             lock.acquire()
@@ -833,13 +907,13 @@ class HarpDevice:
         on the other core seeing a half-written value.  Sends no event."""
         reg = self.bank.get(address)
         if reg is None:
-            raise ValueError("no register at %d" % address)
+            raise ValueError(f"no register at {address}")
         if not isinstance(data, (bytes, bytearray, memoryview)):
             from .framing import _pack_value
 
             data = _pack_value(data, reg.payload_type)
         if len(data) != len(reg.storage):
-            raise ValueError("register %d holds %d bytes" % (address, len(reg.storage)))
+            raise ValueError(f"register {address} holds {len(reg.storage)} bytes")
         lock = self.reg_lock
         if lock is not None:
             lock.acquire()
@@ -887,7 +961,7 @@ class HarpDevice:
                 if setup is not None:
                     setup(self)
                 asyncio.run(self.run())
-            except BaseException as e:  # noqa: B036 — report, don't vanish
+            except BaseException as e:  # noqa: BLE001 — report, don't vanish
                 self.core1_error = e
 
         if stack_size:
@@ -908,7 +982,7 @@ class HarpDevice:
             cdc_iface = getattr(self.transport, "_s", None)
             if cdc_iface is not None and hasattr(cdc_iface, "set_line_state_cb"):
                 cdc_iface.set_line_state_cb(self._line_state_cb)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — the DTR hook is optional
             pass
         # All registers exist now: restore NONVOLATILE values from NVM and
         # publish the boot source (BOOT_EE / BOOT_DEF) in R_RESET_DEV.
@@ -920,7 +994,11 @@ class HarpDevice:
         # A transport with its own Harp binding owns the request path.
         # Dual-core access still goes through the lock-aware dispatcher.
         pump = None
-        if bind is None and self.dispatcher.lock is None and hasattr(self.tx_q, "unfinished"):
+        if (
+            bind is None
+            and self.dispatcher.lock is None
+            and hasattr(self.tx_q, "unfinished")
+        ):
             import sys
 
             if sys.platform == "rp2":
@@ -930,6 +1008,7 @@ class HarpDevice:
                     pass  # stripped builds without native/Viper support
                 else:
                     pump = StreamPump(self.transport, self.dispatcher, self.decoder)
+        tasks: list
         if pump is None:
             tasks = [
                 usb_rx_task(self.transport, self.decoder, self.rx_q, self.slabs),

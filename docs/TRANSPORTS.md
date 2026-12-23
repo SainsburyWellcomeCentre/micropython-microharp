@@ -88,7 +88,7 @@ asyncio.run(device.run())
 ```
 
 For a host adapter on COM12, use
-`python test/benchmark.py --port COM12 --baud 921600`. The adapter port
+`uv run --no-project --with pyserial test/benchmark.py --port COM12 --baud 921600`. The adapter port
 is independent of any USB interfaces on the board.
 
 ## Custom streams

@@ -4,7 +4,7 @@ import asyncio
 import gc
 import time
 
-from microharp import HarpDevice, PT_U16
+from microharp import PT_U16, HarpDevice
 from microharp.framing import encode_into
 
 N = 256

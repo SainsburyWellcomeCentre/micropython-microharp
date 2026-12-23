@@ -6,9 +6,9 @@ UART1 RX on GP9 accepts optional 100 kbaud clock sync.
 """
 
 import asyncio
-from machine import Pin, UART
 
-from microharp import HarpDevice, PT_U8
+from machine import UART, Pin
+from microharp import PT_U8, HarpDevice
 from microharp.usb_cdc import UsbCdcTransport
 
 REPL = False  # Set True to keep the USB REPL alongside Harp.

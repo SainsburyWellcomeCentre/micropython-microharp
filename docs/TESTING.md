@@ -105,10 +105,9 @@ include USB and host scheduling. The script reads TimestampSecond and
 writes the current OperationControl value back, checking each reply.
 
 ```bash
-pip install pyserial
-python test/benchmark.py --port COM9 --read-bench 500 --write-bench 500
-python test/benchmark.py --port COM9 --read-bench 16 --write-bench 16 --batch-size 64
-python3 test/benchmark.py --port /dev/ttyACM1
+uv run --no-project --with pyserial test/benchmark.py --port COM9 --read-bench 500 --write-bench 500
+uv run --no-project --with pyserial test/benchmark.py --port COM9 --read-bench 16 --write-bench 16 --batch-size 64
+uv run --no-project --with pyserial test/benchmark.py --port /dev/ttyACM1
 ```
 
 `--skip-active` skips the listening phase. The client still writes

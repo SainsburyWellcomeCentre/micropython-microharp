@@ -7,9 +7,9 @@ reports both edges. Use the UART adapter's port for the host client.
 """
 
 import asyncio
-from machine import Pin, UART
 
-from microharp import HarpDevice, UartTransport, PT_U8
+from machine import UART, Pin
+from microharp import PT_U8, HarpDevice, UartTransport
 
 DATA_UART_TX = 0
 DATA_UART_RX = 1

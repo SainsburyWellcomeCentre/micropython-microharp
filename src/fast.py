@@ -8,10 +8,17 @@ to the full decoder instead. No completed WRITE is replayed.
 """
 
 import asyncio
+
 import micropython
 from micropython import const
 
 from .clock import _ticks_us
+
+if "ptr8" not in globals():
+    # Fallback for static analysis. Viper resolves the cast at compile time.
+    def ptr8(obj):
+        return obj
+
 
 # Viper needs literal constants for machine integer arithmetic.
 _HANDLED = const(1)
@@ -104,9 +111,10 @@ class FastRequests:
                     result = 0
                     start = end + 1
                     continue
-                storage = reg.storage
+                storage = reg.storage  # type: ignore[attr-defined]
+                # Viper: len() returns an object, int() makes it a machine int.
                 length = int(len(storage))
-                pt = int(reg.payload_type)
+                pt = int(reg.payload_type)  # type: ignore[attr-defined]
                 error = result - _HANDLED
                 result = 0
                 if length + 12 > limit:
@@ -142,9 +150,11 @@ class FastRequests:
                                 break
                     storage = reg.storage
                     length = int(len(storage))
-                    if field:
-                        if type(storage) is not bytearray or length != (4 if field == 5 else 2):
-                            break
+                    if field and (
+                        type(storage) is not bytearray
+                        or length != (4 if field == 5 else 2)
+                    ):
+                        break
                     if msg == _WRITE:
                         if n != length + 6:
                             error = 1
@@ -251,7 +261,7 @@ class StreamPump:
             end = start + data[start + 1] + 2
             idx = await slabs.lease()
             try:
-                slabs.buf(idx)[:end - start] = data[start:end]
+                slabs.buf(idx)[: end - start] = data[start:end]
                 slabs.set_length(idx, end - start)
                 await queue.put(idx)
             except BaseException:
@@ -266,7 +276,7 @@ class StreamPump:
         for frame in self.decoder.feed(data):
             try:
                 await dispatcher._handle_one(frame, len(frame))
-            except Exception:
+            except Exception:  # noqa: BLE001 — keep the pump alive
                 dispatcher.errors += 1
 
     @micropython.native
@@ -287,7 +297,7 @@ class StreamPump:
         remaining = 0
         budget = 8
         while True:
-            n = await read(incoming[remaining:remaining + 64] if remaining else first)
+            n = await read(incoming[remaining : remaining + 64] if remaining else first)
             if not n:
                 await asyncio.sleep_ms(0)
                 continue
@@ -324,11 +334,12 @@ class StreamPump:
                 try:
                     result = None
                     if rx[0] & 7 == _READ:
-                        await reg.on_read(reg)
+                        await reg.on_read(reg)  # type: ignore[attr-defined]
                     else:
-                        result = await reg.on_write(reg, incoming[5:rx[1] + 1])
+                        payload = incoming[5 : rx[1] + 1]
+                        result = await reg.on_write(reg, payload)  # type: ignore[attr-defined]
                     requests.result = _HANDLED if result is None else _REJECTED
-                except Exception:
+                except Exception:  # noqa: BLE001 — keep the pump alive
                     dispatcher.errors += 1
                     requests.result = _FAILED
                 size = remaining

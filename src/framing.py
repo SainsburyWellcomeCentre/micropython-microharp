@@ -16,17 +16,14 @@ The checksum uses Viper when available and a Python loop otherwise.
 encode_into and parse_header use the native emitter where supported.
 """
 
-import micropython
-from micropython import const
 import struct
 
-try:
-    ptr8  # type: ignore[used-before-def]  # defined by viper at runtime
-except NameError:
-    # Fallback for static analysis and non-viper contexts.
-    class ptr8:  # type: ignore[no-redef]
-        def __init__(self, _addr):
-            pass
+import micropython
+from micropython import const
+
+# Names the annotation below for static analysis and non-viper contexts.
+# Viper itself resolves `ptr8` at compile time.
+ptr8 = bytearray
 
 
 # `native` and `viper` may be missing on stripped-down MicroPython builds
@@ -95,7 +92,7 @@ _PT_FMT = {
 def _pack_value(value, payload_type: int) -> bytes:
     fmt = _PT_FMT.get(payload_type & 0xCF)  # mask off PT_HAS_TIMESTAMP
     if fmt is None:
-        raise ValueError("bad payload type for packing: 0x%02x" % payload_type)
+        raise ValueError(f"bad payload type for packing: 0x{payload_type:02x}")
     if isinstance(value, (list, tuple)):
         return struct.pack("<" + fmt[1] * len(value), *value)
     return struct.pack(fmt, value)
@@ -122,7 +119,7 @@ try:
         cs: int = 0
         i: int = 0
         while i < n:
-            cs += int(buf[i])  # type: ignore[index]
+            cs += int(buf[i])
             i += 1
         return cs & 0xFF
 
@@ -158,7 +155,9 @@ def encode_into(
     ts_bytes = 6 if has_ts else 0
 
     # Length field = bytes from Address through Checksum
-    length = 1 + 1 + 1 + ts_bytes + payload_len + 1  # addr + port + pt + ts + payload + cs
+    length = (
+        1 + 1 + 1 + ts_bytes + payload_len + 1
+    )  # addr + port + pt + ts + payload + cs
 
     buf[0] = msg_type
     buf[1] = length
@@ -168,11 +167,15 @@ def encode_into(
 
     idx = 5
     if has_ts:
-        struct.pack_into("<IH", buf, idx, ts_seconds & 0xFFFFFFFF, (ts_ticks or 0) & 0xFFFF)
+        struct.pack_into(
+            "<IH", buf, idx, ts_seconds & 0xFFFFFFFF, (ts_ticks or 0) & 0xFFFF
+        )
         idx += 6
 
     if payload_len and payload is not None:
-        buf[idx : idx + payload_len] = payload if len(payload) == payload_len else payload[:payload_len]
+        buf[idx : idx + payload_len] = (
+            payload if len(payload) == payload_len else payload[:payload_len]
+        )
         idx += payload_len
 
     buf[idx] = _checksum(buf, idx)
@@ -196,7 +199,7 @@ class FrameDecoder:
             handle(frame_mv)        # memoryview into internal buffer
     """
 
-    __slots__ = ("_buf", "_mv", "_state", "_idx", "_target", "_max_total")
+    __slots__ = ("_buf", "_idx", "_max_total", "_mv", "_state", "_target")
 
     def __init__(self, max_payload: int = 64):
         # Worst-case frame size: 5 header + 6 ts + payload + 1 cs
@@ -246,7 +249,7 @@ class FrameDecoder:
             else:  # _S_BODY  -- bulk copy
                 avail = n - i
                 need = self._target - self._idx
-                take = avail if avail < need else need
+                take = min(need, avail)
                 buf[self._idx : self._idx + take] = data[i : i + take]
                 self._idx += take
                 i += take

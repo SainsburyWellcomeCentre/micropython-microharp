@@ -8,18 +8,16 @@ Use a value() adapter for an active-low output.
 
 import asyncio
 
-
 from machine import Pin
-
 
 from .clock import Clock
 from .registers import (
-    RegisterBank,
-    R_OPERATION_CONTROL,
-    OP_OP_MODE_MASK,
     OP_OP_MODE_ACTIVE,
-    OP_VISUAL_EN,
+    OP_OP_MODE_MASK,
     OP_OPLED_EN,
+    OP_VISUAL_EN,
+    R_OPERATION_CONTROL,
+    RegisterBank,
 )
 
 _LED_EN = OP_VISUAL_EN | OP_OPLED_EN

@@ -18,7 +18,9 @@ registers start at 32. A custom write handler must update storage itself.
 """
 
 import asyncio
+
 from micropython import const
+
 from .framing import (
     PT_U8,
     PT_U16,
@@ -40,14 +42,14 @@ class RegisterEntry:
     """One register's metadata and storage."""
 
     __slots__ = (
-        "address",
-        "payload_type",
-        "n_elements",
         "access",
-        "storage",
+        "address",
+        "n_elements",
+        "name",
         "on_read",
         "on_write",
-        "name",
+        "payload_type",
+        "storage",
     )
 
     def __init__(
@@ -77,15 +79,18 @@ class RegisterEntry:
 class RegisterBank:
     """Flat dict-backed table.  Lookup is O(1) on small int keys."""
 
-    __slots__ = ("_table", "_read_secs", "_read_ticks", "_write_op")
+    __slots__ = ("_read_secs", "_read_ticks", "_table", "_write_op")
 
     def __init__(self):
         self._table = {}
-        self._read_secs = self._read_ticks = self._write_op = None
+        # Built-in handlers, set by install_common_registers().
+        self._read_secs: object = None
+        self._read_ticks: object = None
+        self._write_op: object = None
 
     def add(self, reg: RegisterEntry):
         if reg.address in self._table:
-            raise ValueError("register address %d already in use" % reg.address)
+            raise ValueError(f"register address {reg.address} already in use")
         self._table[reg.address] = reg
         return reg
 
@@ -153,7 +158,9 @@ RST_NAME_TO_DEFAULT = const(0x08)  # bit 3: restore default DeviceName, reboot
 RST_UPDATE_FIRMWARE = const(0x20)  # bit 5: enter bootloader
 RST_BOOT_DEF = const(0x40)  # bit 6 (read-only): booted with default values
 RST_BOOT_EE = const(0x80)  # bit 7 (read-only): booted from NVM
-_RST_ACTIONS = const(RST_DEF | RST_EE | RST_SAVE | RST_NAME_TO_DEFAULT | RST_UPDATE_FIRMWARE)
+_RST_ACTIONS = const(
+    RST_DEF | RST_EE | RST_SAVE | RST_NAME_TO_DEFAULT | RST_UPDATE_FIRMWARE
+)
 
 # ClockConfig bits — per Harp Device.md §R_CLOCK_CONFIG.
 CLK_REP = const(0x01)  # bit 0: repeat Clock Input on Clock Output
@@ -180,7 +187,7 @@ def _fixed(data, n: int, what: str) -> bytes:
     """Return `data` as exactly `n` bytes, zero-padded.  Raises if too long."""
     data = bytes(data or b"")
     if len(data) > n:
-        raise ValueError("%s longer than %d bytes" % (what, n))
+        raise ValueError(f"{what} longer than {n} bytes")
     return data + bytes(n - len(data))
 
 
@@ -189,7 +196,7 @@ def _default_reboot():
         import machine
 
         machine.reset()
-    except Exception:
+    except (ImportError, AttributeError):
         pass  # CPython tests / ports without machine.reset
 
 
@@ -240,7 +247,7 @@ def install_common_registers(
     slab_pool=None,
     nvm=None,
     reboot=None,
-    bootloader=None
+    bootloader=None,
 ):
     """Populate `bank` with the standard registers at 0..19.
 
@@ -332,9 +339,20 @@ def install_common_registers(
         return None
 
     _add(
-        R_TIMESTAMP_SECOND, PT_U32, access=READ_WRITE, name="TimestampSecond", on_read=_read_secs, on_write=_write_secs
+        R_TIMESTAMP_SECOND,
+        PT_U32,
+        access=READ_WRITE,
+        name="TimestampSecond",
+        on_read=_read_secs,
+        on_write=_write_secs,
     )
-    _add(R_TIMESTAMP_MICRO, PT_U16, access=READ_ONLY, name="TimestampTicks", on_read=_read_ticks)
+    _add(
+        R_TIMESTAMP_MICRO,
+        PT_U16,
+        access=READ_ONLY,
+        name="TimestampTicks",
+        on_read=_read_ticks,
+    )
 
     # ---- 010 OPERATION_CTRL -------------------------------------------------
     # Spec default 0xE4 = ALIVE_EN | OPLED_EN | VISUAL_EN | HEARTBEAT_EN,
@@ -351,7 +369,13 @@ def install_common_registers(
         reg.storage[0] = new
         return None
 
-    op = _add(R_OPERATION_CONTROL, PT_U8, access=READ_WRITE, name="OperationControl", on_write=_op_on_write)
+    op = _add(
+        R_OPERATION_CONTROL,
+        PT_U8,
+        access=READ_WRITE,
+        name="OperationControl",
+        on_write=_op_on_write,
+    )
     op.storage[0] = OP_DEFAULT
     # The RP2 request processor may inline only these exact built-in handlers.
     # Replacing a handler (including via a decorator) restores async dispatch.
@@ -400,7 +424,13 @@ def install_common_registers(
             return _ERR
         return None
 
-    rd = _add(R_RESET_DEV, PT_U8, access=READ_WRITE, name="ResetDevice", on_write=_reset_on_write)
+    rd = _add(
+        R_RESET_DEV,
+        PT_U8,
+        access=READ_WRITE,
+        name="ResetDevice",
+        on_write=_reset_on_write,
+    )
     rd.storage[0] = RST_BOOT_DEF  # updated by nvm.apply_boot_state()
 
     # ---- 012 DEVICE_NAME ----------------------------------------------------
@@ -435,7 +465,9 @@ def install_common_registers(
             name="DeviceName",
         )
     )
-    rn.storage[:] = _fixed(device_name[: DEVICE_NAME_LEN - 1], DEVICE_NAME_LEN, "device_name")
+    rn.storage[:] = _fixed(
+        device_name[: DEVICE_NAME_LEN - 1], DEVICE_NAME_LEN, "device_name"
+    )
 
     # ---- 013 SERIAL_NUMBER (deprecated) -------------------------------------
     rsn = _add(R_SERIAL_NUMBER, PT_U16, access=READ_ONLY, name="SerialNumber")
@@ -458,7 +490,13 @@ def install_common_registers(
         reg.storage[0] = cur & (CLK_LOCK | CLK_UNLOCK | CLK_GEN_ABLE | CLK_REP_ABLE)
         return None
 
-    rc = _add(R_CLOCK_CONFIG, PT_U8, access=READ_WRITE, name="ClockConfig", on_write=_clk_on_write)
+    rc = _add(
+        R_CLOCK_CONFIG,
+        PT_U8,
+        access=READ_WRITE,
+        name="ClockConfig",
+        on_write=_clk_on_write,
+    )
     rc.storage[0] = CLK_UNLOCK
 
     # ---- 015 Reserved (formerly TIMESTAMP_OFFSET) ---------------------------
@@ -470,13 +508,17 @@ def install_common_registers(
             import machine
 
             uid = machine.unique_id()[:UID_LEN]
-        except Exception:
+        except (ImportError, AttributeError):
             uid = b""
-    ru = bank.add(RegisterEntry(R_UID, PT_U8, n_elements=UID_LEN, access=READ_ONLY, name="UID"))
+    ru = bank.add(
+        RegisterEntry(R_UID, PT_U8, n_elements=UID_LEN, access=READ_ONLY, name="UID")
+    )
     ru.storage[:] = _fixed(uid, UID_LEN, "uid")
 
     # ---- 017 TAG ------------------------------------------------------------
-    rt = bank.add(RegisterEntry(R_TAG, PT_U8, n_elements=TAG_LEN, access=READ_ONLY, name="Tag"))
+    rt = bank.add(
+        RegisterEntry(R_TAG, PT_U8, n_elements=TAG_LEN, access=READ_ONLY, name="Tag")
+    )
     rt.storage[:] = _fixed(tag, TAG_LEN, "tag")
 
     # ---- 018 HEARTBEAT ------------------------------------------------------
@@ -493,9 +535,23 @@ def install_common_registers(
     #   [6..8]   HARDWARE  (major, minor, patch)
     #   [9..11]  CORE_ID   (3 chars)
     #   [12..31] INTERFACE_HASH (SHA-1 of device.yml; all-zero = unset)
-    rv = bank.add(RegisterEntry(R_VERSION, PT_U8, n_elements=VERSION_LEN, access=READ_ONLY, name="Version"))
+    rv = bank.add(
+        RegisterEntry(
+            R_VERSION, PT_U8, n_elements=VERSION_LEN, access=READ_ONLY, name="Version"
+        )
+    )
     rv.storage[0:9] = bytes(
-        (harp_major, harp_minor, harp_patch, fw_major, fw_minor, fw_patch, hw_major, hw_minor, hw_patch)
+        (
+            harp_major,
+            harp_minor,
+            harp_patch,
+            fw_major,
+            fw_minor,
+            fw_patch,
+            hw_major,
+            hw_minor,
+            hw_patch,
+        )
     )
     rv.storage[9:12] = _fixed(core_id, 3, "core_id")
     rv.storage[12:32] = _fixed(interface_hash, 20, "interface_hash")

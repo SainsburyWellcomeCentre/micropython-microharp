@@ -1,7 +1,8 @@
 """Exercise HarpDevice.run over a fragmented in-memory stream on RP2."""
 
 import asyncio
-from microharp import HarpDevice, PT_U16
+
+from microharp import PT_U16, HarpDevice
 from microharp.framing import FrameDecoder, encode_into
 
 

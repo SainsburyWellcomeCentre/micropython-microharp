@@ -8,32 +8,40 @@ An unmuted DUMP queues its WRITE reply, clears the trigger bit and
 then sends a READ reply for each readable register.
 """
 
+from .clock import Clock
 from .framing import (
+    MSG_FLAG_ERROR,
     MSG_READ,
     MSG_WRITE,
-    MSG_FLAG_ERROR,
-    encode_into,
     PT_HAS_TIMESTAMP,
+    encode_into,
 )
+from .queue import Queue
 from .registers import (
+    OP_DUMP,
+    OP_MUTE_REPLIES,
+    R_OPERATION_CONTROL,
     READ_ONLY,
     WRITE_ONLY,
-    READ_WRITE,
-    R_OPERATION_CONTROL,
-    OP_MUTE_REPLIES,
-    OP_DUMP,
-    RegisterEntry,
     RegisterBank,
+    RegisterEntry,
 )
-from .clock import Clock
-from .queue import Queue
 from .transport import SlabPool
 
 
 class Dispatcher:
     """Owns the register bank, slab pool, and TX queue references."""
 
-    __slots__ = ("bank", "clock", "rx_q", "tx_q", "slabs", "default_port", "errors", "lock")
+    __slots__ = (
+        "bank",
+        "clock",
+        "default_port",
+        "errors",
+        "lock",
+        "rx_q",
+        "slabs",
+        "tx_q",
+    )
 
     def __init__(
         self,
@@ -65,7 +73,9 @@ class Dispatcher:
         op = self.bank.get(R_OPERATION_CONTROL)
         return op is not None and (op.storage[0] & OP_MUTE_REPLIES)
 
-    async def _send_error(self, msg_type: int, address: int, port: int, secs: int, ticks: int):
+    async def _send_error(
+        self, msg_type: int, address: int, port: int, secs: int, ticks: int
+    ):
         slab_idx = await self.slabs.lease()
         slab = self.slabs.buf(slab_idx)
         # Error reply: same operation, ERROR flag set, no payload (or zero).
@@ -86,7 +96,9 @@ class Dispatcher:
         self.slabs.set_length(slab_idx, n)
         await self.tx_q.put(slab_idx)
 
-    async def _send_reg_reply(self, msg_type: int, reg: RegisterEntry, port: int, secs: int, ticks: int):
+    async def _send_reg_reply(
+        self, msg_type: int, reg: RegisterEntry, port: int, secs: int, ticks: int
+    ):
         slab_idx = await self.slabs.lease()
         slab = self.slabs.buf(slab_idx)
         # See _send_error: timestamp comes from the caller, not from now().
@@ -127,7 +139,7 @@ class Dispatcher:
             slab_idx = await rx_get()
             try:
                 await handle_one(slabs_buf(slab_idx), slabs_length(slab_idx))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 # Don't kill the dispatcher; do not print() (stdout may be
                 # the Harp wire).  Bump a counter the app can expose.
                 self.errors = (self.errors + 1) & 0xFFFFFFFF
@@ -165,7 +177,11 @@ class Dispatcher:
 
         elif op == MSG_WRITE:
             # Validate — no handler runs on a bad request.
-            if reg is None or not (reg.access & WRITE_ONLY) or length - po - 1 != len(reg.storage):
+            if (
+                reg is None
+                or not (reg.access & WRITE_ONLY)
+                or length - po - 1 != len(reg.storage)
+            ):
                 secs, ticks = self.clock.now()
                 if not self._replies_muted():
                     await self._send_error(op, address, port, secs, ticks)

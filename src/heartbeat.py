@@ -18,29 +18,32 @@ The task subscribes to `clock.tick` and reuses payload buffers.
 
 import struct
 
-from .framing import MSG_EVENT, encode_into, PT_U16, PT_U32
 from .clock import Clock
-
-try:
-    from asyncio import Queue  # type: ignore[attr-defined]  # missing from MicroPico stubs
-except (ImportError, AttributeError):
-    from .queue import Queue  # fallback for bare RP2 / stripped MicroPython builds
-from .transport import SlabPool
+from .framing import MSG_EVENT, PT_U16, PT_U32, encode_into
+from .queue import Queue
 from .registers import (
-    R_TIMESTAMP_SECOND,
-    R_HEARTBEAT,
-    R_OPERATION_CONTROL,
-    OP_HEARTBEAT_EN,
-    OP_ALIVE_EN,
-    OP_OP_MODE_MASK,
-    OP_OP_MODE_ACTIVE,
     HB_IS_ACTIVE,
     HB_IS_SYNCHRONIZED,
+    OP_ALIVE_EN,
+    OP_HEARTBEAT_EN,
+    OP_OP_MODE_ACTIVE,
+    OP_OP_MODE_MASK,
+    R_HEARTBEAT,
+    R_OPERATION_CONTROL,
+    R_TIMESTAMP_SECOND,
     RegisterBank,
 )
+from .transport import SlabPool
 
 
-async def heartbeat_task(clock: Clock, bank: RegisterBank, tx_queue: Queue, slab_pool: SlabPool, *, port: int = 255):
+async def heartbeat_task(
+    clock: Clock,
+    bank: RegisterBank,
+    tx_queue: Queue,
+    slab_pool: SlabPool,
+    *,
+    port: int = 255,
+):
     """Emit a 1 Hz status EVENT when enabled and OP_MODE == Active."""
     tick_ev = clock.tick.subscribe()
     op_reg = bank.get(R_OPERATION_CONTROL)

@@ -14,3 +14,11 @@ packages = ["src"]
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = "microharp"
+
+[tool.ruff.lint]
+# These rules suggest code that is valid on CPython but breaks on MicroPython.
+ignore = [
+    "RUF007", # itertools.pairwise() does not exist
+    "RUF046", # Viper needs int(len(x)) to get a machine integer
+    "UP041",  # there is no builtin TimeoutError, only asyncio.TimeoutError
+]

@@ -6,11 +6,10 @@ Talks to a Harp device over a serial port (USB CDC or UART bridge).
 Self-contained — only requires `pyserial`.
 
 Run on Windows:
-    pip install pyserial
-    python test/benchmark.py --port COM9
+    uv run --no-project --with pyserial test/benchmark.py --port COM9
 
 Linux example with the secondary CDC on /dev/ttyACM1
-    python3 test/benchmark.py --port /dev/ttyACM1
+    uv run --no-project --with pyserial test/benchmark.py --port /dev/ttyACM1
 
 What it does, in order:
     1.  Open the port and clear any pending bytes.
@@ -31,12 +30,12 @@ import struct
 import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Optional
+from typing import Any
 
 try:
     import serial  # type: ignore[import-untyped]
 except ImportError:
-    sys.exit("This script needs pyserial: pip install pyserial")
+    sys.exit("This script needs pyserial: uv run --no-project --with pyserial test/benchmark.py")
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +131,7 @@ def encode(msg_type, address, port, payload_type, payload=b""):
     return frame + bytes([cs])
 
 
-def decode_frame(buf: bytes) -> Optional[dict[str, Any]]:
+def decode_frame(buf: bytes) -> dict[str, Any] | None:
     """Validate checksum and split a complete frame.  Returns dict.
 
     Frame layout: [type][len][addr][port][pt][ts(6) optional][payload][cs]
@@ -207,7 +206,7 @@ def request_reply(
     payload: bytes = b"",
     payload_type: int = PT_U8,
     timeout: float = 1.0,
-) -> tuple[Optional[dict[str, Any]], Optional[float]]:
+) -> tuple[dict[str, Any] | None, float | None]:
     """Send one request, wait for the matching reply for `addr`.
 
     Returns (reply_dict, pc_rtt_seconds).
@@ -254,7 +253,7 @@ _OP_FLAGS = [
 def _fmt_op_control(val):
     mode = _OP_MODE_NAMES.get(val & 0x03, "?")
     parts = ["STANDBY=%s" % (mode == "STANDBY"), "ACTIVE=%s" % (mode == "ACTIVE")]
-    parts += ["%s=%s" % (name, bool(val & mask)) for mask, name in _OP_FLAGS]
+    parts += [f"{name}={bool(val & mask)}" for mask, name in _OP_FLAGS]
     return ", ".join(parts)
 
 
@@ -263,31 +262,31 @@ def _fmt_version_array(payload):
     then CORE_ID 3 ASCII chars, then INTERFACE_HASH 20 bytes SHA-1 LE."""
     if len(payload) < 12:
         return payload.hex(" ")
-    proto = "%d.%d.%d" % (payload[0], payload[1], payload[2])
-    fw = "%d.%d.%d" % (payload[3], payload[4], payload[5])
-    hw = "%d.%d.%d" % (payload[6], payload[7], payload[8])
+    proto = f"{payload[0]}.{payload[1]}.{payload[2]}"
+    fw = f"{payload[3]}.{payload[4]}.{payload[5]}"
+    hw = f"{payload[6]}.{payload[7]}.{payload[8]}"
     try:
         core_id = bytes(payload[9:12]).decode("ascii").rstrip("\x00")
-    except Exception:
+    except UnicodeDecodeError:
         core_id = payload[9:12].hex()
-    parts = ["PROTOCOL=%s" % proto, "FIRMWARE=%s" % fw, "HARDWARE=%s" % hw, "CORE_ID=%s" % core_id]
+    parts = [f"PROTOCOL={proto}", f"FIRMWARE={fw}", f"HARDWARE={hw}", f"CORE_ID={core_id}"]
     if len(payload) >= 32:
         ih = bytes(payload[12:32])
         if any(ih):
-            parts.append("INTERFACE_HASH=%s" % ih.hex())
+            parts.append(f"INTERFACE_HASH={ih.hex()}")
     return "  ".join(parts)
 
 
 def _fmt_heartbeat(val):
     """R_HEARTBEAT (U16): IS_SYNCHRONIZED [bit 0], IS_ACTIVE [bit 1]."""
-    return "IS_ACTIVE=%s  IS_SYNCHRONIZED=%s" % (bool(val & 0x02), bool(val & 0x01))
+    return f"IS_ACTIVE={bool(val & 0x02)}  IS_SYNCHRONIZED={bool(val & 0x01)}"
 
 
 def fmt_payload(addr, payload):
     info = EXPECTED.get(addr)
     if info is None:
         return repr(payload)
-    pt, name, fmt = info
+    _, _, fmt = info
 
     # Register-specific decoders.
     if addr == R_OPERATION_CONTROL and payload:
@@ -296,10 +295,10 @@ def fmt_payload(addr, payload):
         return _fmt_version_array(payload)
     if addr == R_TIMESTAMP_SECOND and fmt:
         val = struct.unpack(fmt, payload)[0]
-        return "%d s" % val
+        return f"{val} s"
     if addr == R_TIMESTAMP_MICRO and fmt:
         val = struct.unpack(fmt, payload)[0]
-        return "%d µs" % (val * 32)
+        return f"{val * 32} µs"
     if addr == R_HEARTBEAT and fmt:
         val = struct.unpack(fmt, payload)[0]
         return _fmt_heartbeat(val)
@@ -322,7 +321,7 @@ def fmt_payload(addr, payload):
         # Array payload — show as ASCII if printable, else hex.
         if all(32 <= b < 127 or b == 0 for b in payload):
             s = payload.split(b"\x00", 1)[0].decode("ascii", "replace")
-            return "%r" % s
+            return f"{s!r}"
         return payload.hex(" ")
 
     elem_size = struct.calcsize(fmt)
@@ -363,13 +362,13 @@ def _expand_version(payload):
     if len(payload) < 12:
         return [("  (raw)", payload.hex(" "))]
     rows = [
-        ("  PROTOCOL", "%d.%d.%d" % (payload[0], payload[1], payload[2])),
-        ("  FIRMWARE", "%d.%d.%d" % (payload[3], payload[4], payload[5])),
-        ("  HARDWARE", "%d.%d.%d" % (payload[6], payload[7], payload[8])),
+        ("  PROTOCOL", f"{payload[0]}.{payload[1]}.{payload[2]}"),
+        ("  FIRMWARE", f"{payload[3]}.{payload[4]}.{payload[5]}"),
+        ("  HARDWARE", f"{payload[6]}.{payload[7]}.{payload[8]}"),
     ]
     try:
         core_id = bytes(payload[9:12]).decode("ascii").rstrip("\x00")
-    except Exception:
+    except UnicodeDecodeError:
         core_id = payload[9:12].hex()
     rows.append(("  CORE_ID", core_id))
     if len(payload) >= 32:

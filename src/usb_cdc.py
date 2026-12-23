@@ -5,11 +5,12 @@ usb.device.get().init(). This transport owns the runtime USB configuration.
 """
 
 import asyncio
+from struct import pack_into
+
 import micropython
 from machine import USBDevice
-from struct import pack_into
-from usb.device.cdc import CDCInterface
-from usb.device.core import Descriptor
+from usb.device.cdc import CDCInterface  # type: ignore[import-not-found]
+from usb.device.core import Descriptor  # type: ignore[import-not-found]
 
 from .fast import FastRequests
 from .transport import StreamTransport
@@ -35,7 +36,9 @@ class UsbCdcTransport(StreamTransport):
         self._open = self._reading = self._writing = False
         self._sending = self._resume = False
         self._size = self._offset = 0
-        self._fast = self._dispatcher = None
+        # Set by _bind_harp(); _allow stays False until then.
+        self._fast: FastRequests = None  # type: ignore[assignment]
+        self._dispatcher = None
         self._allow = False
         self._s = cdc = CDCInterface(baudrate=1_000_000, timeout=0)
         usb = USBDevice()
@@ -50,15 +53,23 @@ class UsbCdcTransport(StreamTransport):
         desc = Descriptor(bytearray(len(prefix) + 128))
         desc.extend(prefix)
         cdc.desc_cfg(desc, builtin.itf_max, max(1, builtin.ep_max), strings)
-        config = desc.b[:desc.o]
+        config = desc.b[: desc.o]
         pack_into("<HB", config, 2, len(config), builtin.itf_max + cdc.num_itfs())
         device = bytearray(builtin.desc_dev)
         device[4:7] = bytes(3)  # class, subclass and protocol per interface
         self._ep_in = cdc.ep_d_in
         self._ep_out = cdc.ep_d_out
         usb.active(False)
-        usb.builtin_driver = builtin
-        usb.config(device, config, strings, self._on_open, self._reset, cdc.on_interface_control_xfer, self._xfer)
+        usb.builtin_driver = builtin  # type: ignore[attr-defined]
+        usb.config(
+            device,
+            config,
+            strings,
+            self._on_open,
+            self._reset,
+            cdc.on_interface_control_xfer,
+            self._xfer,
+        )
         usb.active(True)
 
     def _bind_harp(self, dispatcher, decoder):
@@ -84,7 +95,7 @@ class UsbCdcTransport(StreamTransport):
     @micropython.native
     def _arm(self):
         start = self._size
-        packet = self._view[start:start + 64] if start else self._packet
+        packet = self._view[start : start + 64] if start else self._packet
         self._submit(self._ep_out, packet)
 
     def _deliver(self):
@@ -110,7 +121,12 @@ class UsbCdcTransport(StreamTransport):
             self._arm()
             return
         self._size += count
-        if not self._allow or self._writing or self._sending or not self._dispatcher.tx_q.empty():
+        if (
+            not self._allow
+            or self._writing
+            or self._sending
+            or not self._dispatcher.tx_q.empty()  # type: ignore[union-attr]
+        ):
             self._deliver()
             return
         fast = self._fast
@@ -140,7 +156,7 @@ class UsbCdcTransport(StreamTransport):
                 self._arm()
             await self._ready.wait()
         n = min(len(buf), self._size - self._offset)
-        buf[:n] = self._view[self._offset:self._offset + n]
+        buf[:n] = self._view[self._offset : self._offset + n]
         self._offset += n
         return n
 

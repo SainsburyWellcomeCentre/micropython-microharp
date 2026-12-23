@@ -58,8 +58,7 @@ class Nvm:
         tmp = self.path + ".tmp"
         with open(tmp, "wb") as f:
             f.write(_MAGIC)
-            for addr in entries:
-                data = entries[addr]
+            for addr, data in entries.items():
                 f.write(bytes((addr, len(data))))
                 f.write(data)
         try:
@@ -93,7 +92,11 @@ class Nvm:
         for addr in entries:
             reg = bank.get(addr)
             data = entries[addr]
-            if reg is not None and (reg.access & NONVOLATILE) and len(data) == len(reg.storage):
+            if (
+                reg is not None
+                and (reg.access & NONVOLATILE)
+                and len(data) == len(reg.storage)
+            ):
                 reg.storage[:] = data
         return True
 

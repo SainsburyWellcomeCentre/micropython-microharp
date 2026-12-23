@@ -25,7 +25,7 @@ starting the app to keep a separate USB REPL for debugging and `mpremote`.
 | `REPL = True` | COM8 | COM9 |
 
 These are example Windows port assignments. Check yours with
-`python -m serial.tools.list_ports` after the device reconnects.
+`mpremote connect list` after the device reconnects.
 Use COM8 for installation while the firmware REPL is available.
 Close serial monitors before running `mpremote`. On Windows the board may
 disconnect during the first soft reset. Wait for COM8 to reappear, then
@@ -33,12 +33,13 @@ repeat the command.
 
 ### Install this checkout
 
-From the repository root, install the host tools and the local package.
+From the repository root, use [uv](https://docs.astral.sh/uv/)
+to install `mpremote`, then install the local package.
 The [manifest](package.json) includes the `usb-device-cdc` dependency.
 Installing it with `mip` requires network access on the host.
 
 ```bash
-python -m pip install mpremote pyserial
+uv tool install mpremote
 mpremote connect COM8 mip install package.json
 ```
 
@@ -83,7 +84,7 @@ a recovery path before making that configuration permanent.
 ```bash
 mpremote connect COM8 cp example/example_secondary_cdc.py :main.py
 mpremote connect COM8 reset
-python test/benchmark.py --port COM9 --listen 5
+uv run --no-project --with pyserial test/benchmark.py --port COM9 --listen 5
 ```
 
 The host client reads registers, requests a dump, times reads and writes,

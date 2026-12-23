@@ -19,19 +19,15 @@ Why a ring rather than one slot: bursts.  A button bouncing or a fast
 encoder can fire several edges per ms; a single slot drops events.
 """
 
-import micropython
-import asyncio
-import time
 import array
+import asyncio
 
-from .framing import MSG_EVENT, encode_into
+import micropython
+
 from .clock import Clock, _ticks_us  # fast hardware-timer read on RP2
+from .framing import MSG_EVENT, encode_into
+from .queue import Queue
 from .registers import RegisterBank
-
-try:
-    from asyncio import Queue  # type: ignore[attr-defined]  # missing from MicroPico stubs
-except (ImportError, AttributeError):
-    from .queue import Queue  # fallback for bare RP2 / stripped MicroPython builds
 from .transport import SlabPool
 
 _native = getattr(micropython, "native", lambda fn: fn)
@@ -45,7 +41,7 @@ _native = getattr(micropython, "native", lambda fn: fn)
 class _IrqRing:
     """Lock-free SPSC: one IRQ writer, one task reader.  Power-of-two size."""
 
-    __slots__ = ("_size", "_mask", "_ts", "_pl", "_head", "_tail")
+    __slots__ = ("_head", "_mask", "_pl", "_size", "_tail", "_ts")
 
     def __init__(self, size: int = 16):
         # Round up to a power of two.
@@ -129,19 +125,18 @@ class EventSource:
     """
 
     __slots__ = (
-        "address",
-        "port",
-        "payload_type",
-        "ring",
-        "flag",
-        "clock",
-        "tx_q",
-        "slabs",
-        "_pack",
+        "_flag_set",  # pre-bound for hard-IRQ paths, see emit()
         "_op_reg",
-        # Pre-bound callables for hard-IRQ paths (see emit()):
-        "_ring_push",
-        "_flag_set",
+        "_pack",
+        "_ring_push",  # pre-bound for hard-IRQ paths, see emit()
+        "address",
+        "clock",
+        "flag",
+        "payload_type",
+        "port",
+        "ring",
+        "slabs",
+        "tx_q",
     )
 
     def __init__(
@@ -230,7 +225,7 @@ class EventSource:
 
         # Local imports for the OP_MODE constants — avoid module-level
         # name shadowing.
-        from .registers import OP_OP_MODE_MASK, OP_OP_MODE_ACTIVE
+        from .registers import OP_OP_MODE_ACTIVE, OP_OP_MODE_MASK
 
         while True:
             await flag_wait()
@@ -245,7 +240,10 @@ class EventSource:
                 # We still drain the ring (so it doesn't backlog) but
                 # silently drop entries until the device is Active again.
                 op_reg = self._op_reg
-                if op_reg is not None and (op_reg.storage[0] & OP_OP_MODE_MASK) != OP_OP_MODE_ACTIVE:
+                if (
+                    op_reg is not None
+                    and (op_reg.storage[0] & OP_OP_MODE_MASK) != OP_OP_MODE_ACTIVE
+                ):
                     continue
 
                 # Translate the IRQ-captured ticks_us into Harp (seconds,
@@ -299,7 +297,8 @@ def _convert_to_harp_ts(clock: Clock, t_irq_us: int):
 # ---------------------------------------------------------------------------
 
 try:
-    from machine import disable_irq as _disable_irq, enable_irq as _enable_irq
+    from machine import disable_irq as _disable_irq  # type: ignore[assignment]
+    from machine import enable_irq as _enable_irq  # type: ignore[assignment]
 except ImportError:  # CPython test harness
 
     def _disable_irq():
@@ -326,7 +325,7 @@ class Mailbox:
     pushing in the same instant can lose one request.
     """
 
-    __slots__ = ("_fns", "_ring", "_push", "_flag", "_set", "_schedule", "via_loop")
+    __slots__ = ("_flag", "_fns", "_push", "_ring", "_schedule", "_set", "via_loop")
 
     def __init__(self, size: int = 16):
         self._fns = []
@@ -350,7 +349,7 @@ class Mailbox:
             _enable_irq(st)
             self._set()
         else:
-            self._schedule(self._fns[fn_id], arg)
+            self._schedule(self._fns[fn_id], arg)  # type: ignore[misc]
 
     async def run(self):
         pop = self._ring.pop
@@ -399,17 +398,17 @@ class TaskSequence:
     """
 
     __slots__ = (
-        "_states",
-        "_guards",
-        "_on_timeout",
+        "_apply_bound",
         "_cur_state",
         "_cur_task",
-        "_schedule",
-        "_apply_bound",
-        "_mailbox",
         "_fid",
+        "_guards",
         "_idx",
+        "_mailbox",
         "_names",
+        "_on_timeout",
+        "_schedule",
+        "_states",
     )
 
     def __init__(self, states, *, guards=None, on_timeout=None, mailbox=None):
@@ -441,7 +440,7 @@ class TaskSequence:
         if mb is not None and mb.via_loop:
             mb.call(self._fid, self._idx.get(state_name, 0))
         else:
-            self._schedule(self._apply_bound, state_name)
+            self._schedule(self._apply_bound, state_name)  # type: ignore[misc]
 
     def _apply_idx(self, idx):
         self._apply(self._names[idx])
@@ -471,6 +470,7 @@ class TaskSequence:
                 await factory()
             else:
                 await asyncio.wait_for(factory(), timeout_s)
+        # MicroPython has no builtin TimeoutError, only asyncio's.
         except asyncio.TimeoutError:
             if self._on_timeout is not None:
                 await self._on_timeout(name)
