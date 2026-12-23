@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Check versions and file list
+        shell: python
+        run: |
+          import json, os, sys, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          # v2.4.1-rc1 may tag a commit whose files already say 2.4.1.
+          allowed = {tag, tag.split("-")[0]}
+          package = json.loads(Path("package.json").read_text())
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+
+          errors = []
+          for name, version in (
+              ("package.json", package["version"]),
+              ("pyproject.toml", project["version"]),
+          ):
+              if version not in allowed:
+                  errors.append(f"{name} has version {version}, but the tag is {tag}")
+
+          # mip only installs the files listed in package.json.
+          listed = {source for _, source in package["urls"]}
+          actual = {path.as_posix() for path in Path("src").rglob("*.py")}
+          for path in sorted(actual - listed):
+              errors.append(f"{path} is missing from package.json")
+          for path in sorted(listed - actual):
+              errors.append(f"package.json lists {path}, which does not exist")
+
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(bool(errors))
+
+      - name: Run tests
+        run: python -B test/test.py -v
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          args=(--verify-tag --title "$TAG" --generate-notes)
+          # Tags such as v2.4.1-rc1 become pre-releases.
+          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$TAG" "${args[@]}"

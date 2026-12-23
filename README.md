@@ -141,6 +141,30 @@ for event tests. The [RP2 scripts](test/board/) run separately through COM8.
 
 The package sources live in [src/](src/). On the board the package is named `microharp`.
 
+## Releasing
+
+1. Set the new version in both `package.json` and `pyproject.toml`, and commit.
+2. Push a pre-release tag to try the release out:
+
+```bash
+git tag v2.4.1-rc1
+git push origin master v2.4.1-rc1
+```
+
+3. If the workflow passes, tag the same commit with the final version. If it
+   fails, fix the problem and go back to step 2 with `-rc2`.
+
+```bash
+git tag v2.4.1 v2.4.1-rc1
+git push origin v2.4.1
+```
+
+The [release workflow](.github/workflows/release.yml) checks that the versions
+match the tag and that `package.json` lists every file in `src/`, runs the host
+suite, then publishes a GitHub release with generated notes. Tags with a suffix,
+such as `v2.4.1-rc1`, are published as pre-releases. The version files can
+already hold the final version (`2.4.1`).
+
 ## License
 
 **Sainsbury Wellcome Centre code, firmware, and software is released under the [BSD 3-Clause License](https://opensource.org/license/bsd-3-clause).**
